@@ -36,8 +36,15 @@ if BASE_DIR not in sys.path:
 from utils.analytics import (
     plot_accuracy_vs_footprint,
     plot_accuracy_vs_macro_f1,
+    plot_decision_tree_impurity_curve,
     plot_feature_distribution_comparison,
+    plot_knn_distance_curve,
+    plot_linear_coef_weights,
+    plot_logistic_regression_sigmoid_curve,
     plot_model_consensus_bar,
+    plot_naive_bayes_gaussian_curves,
+    plot_score_distribution,
+    plot_svm_margin_boundary_line,
     plot_top10_feature_importance,
     plot_traffic_class_horizontal,
 )
@@ -123,6 +130,7 @@ def init_session_state() -> None:
         "results_summary": None,
         "download_df": None,
         "eval_metrics": None,
+        "X_proc": None,
         "active_model_name": "Decision Tree",
         "inference_ms": None,
         "missing_columns_detected": [],
@@ -204,6 +212,7 @@ def execute_dataset_pipeline(
         st.session_state.uploaded_filename = filename
         st.session_state.results_summary = res_summary
         st.session_state.download_df = down_df
+        st.session_state.X_proc = None
         st.session_state.active_model_name = "Production Decision Tree (80F)"
         st.session_state.inference_ms = elapsed_ms
         st.session_state.production_80f_note = (
@@ -236,6 +245,7 @@ def execute_dataset_pipeline(
     st.session_state.uploaded_filename = filename
     st.session_state.results_summary = res_summary
     st.session_state.download_df = down_df
+    st.session_state.X_proc = X_proc
     st.session_state.active_model_name = target_model_name
     st.session_state.inference_ms = elapsed_ms
     st.session_state.eval_metrics = (
@@ -474,6 +484,113 @@ if active_view == VIEW_OPTIONS[0]:
                 use_container_width=True,
                 key="v1_feat_box",
             )
+
+        # Model-Specific Line Graph & Internal Decision Visuals
+        active_name = st.session_state.active_model_name
+        X_proc_active = st.session_state.X_proc
+        render_section_heading(
+            f"How {active_name} Classifies This Traffic",
+            "Model-specific decision curve, boundary line graph, and internal parameters from the frozen .pkl artifact.",
+        )
+
+        if active_name == "Logistic Regression" and X_proc_active is not None:
+            lr_target = st.selectbox(
+                "Inspect Sigmoid Curve & Linear Weights for Target Class",
+                options=class_names,
+                index=class_names.index("DOS_SYN_Hping") if "DOS_SYN_Hping" in class_names else 0,
+                key="lr_target_cls",
+            )
+            mc1, mc2 = st.columns(2, gap="large")
+            with mc1:
+                st.plotly_chart(
+                    plot_logistic_regression_sigmoid_curve(model_obj, X_proc_active, res_df, lr_target),
+                    use_container_width=True,
+                    key="v1_lr_sigmoid",
+                )
+            with mc2:
+                st.plotly_chart(
+                    plot_linear_coef_weights(model_obj, feature_info, lr_target, "Logistic Regression"),
+                    use_container_width=True,
+                    key="v1_lr_coef",
+                )
+        elif active_name == "SVM" and X_proc_active is not None:
+            svm_target = st.selectbox(
+                "Inspect Hyperplane Margin Curve for Target Class",
+                options=class_names,
+                index=class_names.index("DOS_SYN_Hping") if "DOS_SYN_Hping" in class_names else 0,
+                key="svm_target_cls",
+            )
+            mc1, mc2 = st.columns(2, gap="large")
+            with mc1:
+                st.plotly_chart(
+                    plot_svm_margin_boundary_line(model_obj, X_proc_active, res_df, svm_target),
+                    use_container_width=True,
+                    key="v1_svm_margin",
+                )
+            with mc2:
+                st.plotly_chart(
+                    plot_linear_coef_weights(model_obj, feature_info, svm_target, "LinearSVC"),
+                    use_container_width=True,
+                    key="v1_svm_coef",
+                )
+        elif active_name == "KNN" and X_proc_active is not None:
+            mc1, mc2 = st.columns(2, gap="large")
+            with mc1:
+                st.plotly_chart(
+                    plot_knn_distance_curve(model_obj, X_proc_active, res_df),
+                    use_container_width=True,
+                    key="v1_knn_dist",
+                )
+            with mc2:
+                st.plotly_chart(
+                    plot_score_distribution(res_df, "Probability"),
+                    use_container_width=True,
+                    key="v1_knn_scores",
+                )
+        elif active_name == "Naive Bayes":
+            numeric_clean = [f.replace("num__", "").replace("cat__", "") for f in feature_info.get("numeric_features", [])]
+            nb_feat = st.selectbox(
+                "Inspect Gaussian Bell Curve (μ, σ²) for Feature",
+                options=numeric_clean or ["id.resp_p"],
+                index=numeric_clean.index("id.resp_p") if "id.resp_p" in numeric_clean else 0,
+                key="nb_feat_select",
+            )
+            mc1, mc2 = st.columns(2, gap="large")
+            with mc1:
+                st.plotly_chart(
+                    plot_naive_bayes_gaussian_curves(model_obj, feature_info, nb_feat),
+                    use_container_width=True,
+                    key="v1_nb_gauss",
+                )
+            with mc2:
+                st.plotly_chart(
+                    plot_score_distribution(res_df, "Probability"),
+                    use_container_width=True,
+                    key="v1_nb_scores",
+                )
+        else:
+            # Decision Tree or Production Decision Tree (80F)
+            tree_target = prod_model if active_name.startswith("Production") and prod_model is not None else model_obj
+            mc1, mc2 = st.columns(2, gap="large")
+            with mc1:
+                st.plotly_chart(
+                    plot_decision_tree_impurity_curve(tree_target),
+                    use_container_width=True,
+                    key="v1_dt_impurity",
+                )
+            with mc2:
+                if active_name.startswith("Production"):
+                    st.plotly_chart(
+                        plot_score_distribution(res_df, "Probability"),
+                        use_container_width=True,
+                        key="v1_dt80_scores",
+                    )
+                else:
+                    st.plotly_chart(
+                        plot_top10_feature_importance(tree_target, feature_info),
+                        use_container_width=True,
+                        key="v1_dt_top10",
+                    )
 
         # Filterable Prediction Results Table
         render_section_heading(
