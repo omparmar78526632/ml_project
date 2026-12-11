@@ -1,1088 +1,686 @@
 """
-AI-Powered IoT Intrusion Detection and Cyber Threat Analytics Dashboard
-========================================================================
-Interactive multi-model Streamlit application for RT-IoT2022 network threat classification.
-Loads and compares 5 pre-trained models: Decision Tree, KNN, Logistic Regression, SVM, Naive Bayes.
-Uses pre-fitted ColumnTransformer (82 input features -> 92 processed features -> 12 attack classes).
+RT-IoT2022 Network Intrusion Detection & ML Benchmarking Dashboard
+=================================================================
+Stripe / Vercel Light Theme interface with 3 educational views:
+  1. Live Traffic Analysis & Data Insights
+  2. Why This Model Is Best (Statistical & Visual Proof)
+  3. Single Flow Simulator (All 5 Models Side-by-Side)
 """
 
 import os
 import sys
+import time
+from typing import Any, Dict, List, Optional, Tuple
 
-# Auto-launch with Streamlit if executed directly via `python app.py` or IDE Run button
+import numpy as np
+import pandas as pd
+import streamlit as st
+from sklearn.metrics import precision_recall_fscore_support
+
+# Auto-launch with Streamlit if executed directly via `python app.py`
 try:
     from streamlit.runtime import exists
+
     if not exists():
         import streamlit.web.cli as stcli
+
         sys.argv = ["streamlit", "run", os.path.abspath(__file__)]
         sys.exit(stcli.main())
 except ImportError:
     pass
 
-import math
-import warnings
-import numpy as np
-import pandas as pd
-import streamlit as st
-
-# Ensure base directory is in sys.path
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
+from utils.analytics import (
+    plot_accuracy_vs_footprint,
+    plot_accuracy_vs_macro_f1,
+    plot_feature_distribution_comparison,
+    plot_model_consensus_bar,
+    plot_top10_feature_importance,
+    plot_traffic_class_horizontal,
+)
 from utils.model_loader import (
-    MODEL_REGISTRY,
     DEFAULT_MODELS_DIR,
+    MODEL_REGISTRY,
+    load_classifier_model,
     load_feature_metadata,
     load_preprocessor_artifact,
-    load_classifier_model,
+    load_production_pipeline,
+    resolve_dashboard_models_dir,
 )
 from utils.preprocessing import (
-    THREAT_LEVEL_MAPPING,
-    THREAT_COLORS,
-    READABLE_ATTACK_NAMES,
     PROTO_OPTIONS,
     SERVICE_OPTIONS,
-    ATTACK_PROFILES,
-    validate_input_data,
-    preprocess_data,
-    predict_with_model,
-    predict_single_flow,
     calculate_evaluation_metrics,
-)
-from utils.analytics import (
-    VALIDATION_BENCHMARK_DATA,
-    plot_threat_distribution,
-    plot_threat_level_donut,
-    plot_model_comparison_bar,
-    plot_confusion_matrix_heatmap,
-    plot_feature_importance_top20,
-    plot_score_distribution,
+    predict_production_pipeline,
+    predict_single_flow,
+    predict_with_model,
+    preprocess_data,
+    validate_input_data,
+    validate_production_dataset,
 )
 from utils.ui_components import (
+    BENIGN_TRAFFIC_CLASSES,
     inject_custom_css,
-    render_header,
-    render_kpi_card,
-    render_threat_badge,
+    render_missing_feature_banner,
+    render_model_verdict_card,
+    render_section_heading,
+    render_top_header_left,
+    render_understand_traffic_card,
+    render_view1_kpis,
 )
 
 # -----------------------------------------------------------------------------
-# 1. STREAMLIT INITIALIZATION & THEMING
+# 1. PAGE CONFIGURATION & LIGHT THEME
 # -----------------------------------------------------------------------------
 st.set_page_config(
-    page_title="CyberGuard AI — IoT Threat Analytics",
+    page_title="RT-IoT2022 IoT Intrusion Detection & ML Studio",
     page_icon="🛡️",
     layout="wide",
-    initial_sidebar_state="expanded",
+    initial_sidebar_state="collapsed",
 )
-
 inject_custom_css()
 
-# Session State Variables
-if "uploaded_df" not in st.session_state:
-    st.session_state.uploaded_df = None
-if "uploaded_filename" not in st.session_state:
-    st.session_state.uploaded_filename = None
-if "results_summary" not in st.session_state:
-    st.session_state.results_summary = None
-if "download_df" not in st.session_state:
-    st.session_state.download_df = None
-if "eval_metrics" not in st.session_state:
-    st.session_state.eval_metrics = None
-if "active_model_name" not in st.session_state:
-    st.session_state.active_model_name = "Decision Tree"
-if "single_flow_result" not in st.session_state:
-    st.session_state.single_flow_result = None
+MODEL_DROPDOWN_OPTIONS: List[Tuple[str, str]] = [
+    ("Decision Tree (Recommended • 99.75% Val Acc)", "Decision Tree"),
+    ("K-Nearest Neighbors (KNN • 99.68% Val Acc)", "KNN"),
+    ("Support Vector Machine (SVM • 98.68% Val Acc)", "SVM"),
+    ("Logistic Regression (98.73% Val Acc)", "Logistic Regression"),
+    ("Gaussian Naive Bayes (90.11% Val Acc)", "Naive Bayes"),
+]
+MODEL_LABEL_TO_KEY = dict(MODEL_DROPDOWN_OPTIONS)
+MODEL_KEY_TO_LABEL = {v: k for k, v in MODEL_DROPDOWN_OPTIONS}
+
+DATASET_OPTIONS: List[Tuple[str, str, str]] = [
+    ("Sample: All Traffic Classes Mix", "sample_iot_traffic_all_classes.csv", "benchmark"),
+    ("Sample: Unlabeled Traffic Stream", "sample_iot_traffic_unlabeled.csv", "benchmark"),
+    ("Sample: Missing Features Robustness Test", "sample_missing_features.csv", "missing"),
+    ("Sample: Production 80-Feature Traffic", "sample_production_traffic_80f.csv", "production"),
+    ("Sample: Single Flow Record", "sample_single_flow.csv", "single"),
+    ("Upload Custom CSV", "", "upload"),
+]
+DATASET_LABEL_TO_INFO = {lbl: (fname, mode) for lbl, fname, mode in DATASET_OPTIONS}
+
+VIEW_OPTIONS = [
+    "📊 Live Traffic Analysis & Data Insights",
+    "🏆 Why This Model Is Best",
+    "🎛️ Single Flow Simulator",
+]
+
 
 # -----------------------------------------------------------------------------
-# 2. LOAD METADATA & PREPROCESSOR (CACHED)
+# 2. SESSION STATE INITIALIZATION
+# -----------------------------------------------------------------------------
+def init_session_state() -> None:
+    defaults = {
+        "model_choice_label": MODEL_DROPDOWN_OPTIONS[0][0],
+        "dataset_choice_label": DATASET_OPTIONS[0][0],
+        "active_view": VIEW_OPTIONS[0],
+        "uploaded_df": None,
+        "uploaded_filename": None,
+        "results_summary": None,
+        "download_df": None,
+        "eval_metrics": None,
+        "active_model_name": "Decision Tree",
+        "inference_ms": None,
+        "missing_columns_detected": [],
+        "production_80f_note": None,
+        "default_loaded": False,
+        "last_dataset_key": None,
+        "last_model_key": None,
+        "sim_flow": None,
+        "sim_preset_name": "Default Sample Flow",
+    }
+    for k, v in defaults.items():
+        if k not in st.session_state:
+            st.session_state[k] = v
+
+
+init_session_state()
+
+
+# -----------------------------------------------------------------------------
+# 3. LOAD FROZEN ARTIFACTS (CACHED)
 # -----------------------------------------------------------------------------
 feature_info, class_names, meta_status = load_feature_metadata()
 preprocessor, prep_status = load_preprocessor_artifact()
+selected_model_name = MODEL_LABEL_TO_KEY[st.session_state.model_choice_label]
+model_obj, model_meta = load_classifier_model(selected_model_name)
+prod_model, prod_scaler, prod_features, prod_status = load_production_pipeline()
+
+all_artifacts_ready = (
+    meta_status.get("success", False)
+    and prep_status.get("success", False)
+    and model_meta.get("success", False)
+)
+
 
 # -----------------------------------------------------------------------------
-# 3. SIDEBAR NAVIGATION & REAL-TIME MODEL SELECTOR
+# 4. PIPELINE EXECUTION HELPERS
 # -----------------------------------------------------------------------------
-with st.sidebar:
-    st.markdown(
-        """
-        <div style="display: flex; align-items: center; gap: 10px; padding: 10px 0 16px 0; border-bottom: 1px solid #1E2D4A;">
-            <span style="font-size: 2.2rem;">🛡️</span>
-            <div>
-                <div style="font-size: 1.25rem; font-weight: 800; color: #F8FAFC; letter-spacing: -0.02em;">
-                    CyberGuard AI
-                </div>
-                <div style="font-size: 0.72rem; color: #38BDF8; font-family: 'JetBrains Mono', monospace;">
-                    IoT THREAT MONITORING v3.0
-                </div>
-            </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
+def format_file_size(byte_count: int) -> str:
+    if byte_count >= 1_000_000:
+        return f"{byte_count / 1_000_000:.1f} MB"
+    return f"{byte_count / 1_000:.1f} KB"
 
-    st.markdown("<div style='height: 10px;'></div>", unsafe_allow_html=True)
 
-    # MODEL SELECTION (Dropdown) - Default: Decision Tree
-    st.markdown("#### ⚙️ MODEL SELECTION")
-    selected_model_name = st.selectbox(
-        "Select Detection Model",
-        options=["Decision Tree", "KNN", "Logistic Regression", "SVM", "Naive Bayes"],
-        index=0,
-        help="Select any of the 5 trained models. The dashboard will dynamically load that model and run live predictions.",
-    )
+def get_model_disk_sizes() -> Dict[str, Tuple[str, float]]:
+    """Read actual .pkl sizes from the resolved dashboard_models directory."""
+    models_dir = resolve_dashboard_models_dir()
+    sizes: Dict[str, Tuple[str, float]] = {}
+    for _, m_name in MODEL_DROPDOWN_OPTIONS:
+        fpath = os.path.join(models_dir, MODEL_REGISTRY[m_name]["filename"])
+        b = os.path.getsize(fpath) if os.path.exists(fpath) else 0
+        sizes[m_name] = (format_file_size(b), max(1.0, b / 1000.0))
+    return sizes
 
-    # INPUT MODE (Radio)
-    st.markdown("#### 📥 INPUT MODE")
-    input_mode = st.radio(
-        "Choose Input Format",
-        options=["Upload CSV", "Single Flow Detection"],
-        index=0,
-        help="Switch between batch CSV analysis and single network flow inspection.",
-    )
 
-    st.markdown("<div style='height: 10px;'></div>", unsafe_allow_html=True)
+def execute_dataset_pipeline(
+    raw_df: pd.DataFrame,
+    filename: str,
+    target_model_name: str,
+    mode: str = "benchmark",
+) -> None:
+    """Run validation, imputation (if incomplete), and inference without altering backend logic."""
+    st.session_state.missing_columns_detected = []
+    st.session_state.production_80f_note = None
 
-    # NAVIGATION
-    st.markdown("#### 🧭 NAVIGATION")
-    nav_page = st.radio(
-        "Go to page",
-        options=[
-            "Overview",
-            "Threat Detection",
-            "Model Analysis",
-            "Batch Analysis",
-            "Feature Insights",
-            "About",
-        ],
-        index=0,
-    )
-
-    st.markdown("<div style='height: 16px;'></div>", unsafe_allow_html=True)
-
-    # Loaded Model Telemetry Card
-    st.markdown(
-        """
-        <div class="soc-card" style="padding: 14px 16px; margin-bottom: 8px;">
-            <div style="font-size: 0.72rem; font-weight: 700; color: #94A3B8; text-transform: uppercase; margin-bottom: 8px;">
-                ACTIVE PIPELINE TELEMETRY
-            </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-    model_obj, model_meta = load_classifier_model(selected_model_name)
-
-    if model_meta.get("success", False) and meta_status.get("success", False):
-        st.markdown(
-            f"""
-            <div style="display: flex; flex-direction: column; gap: 6px; font-size: 0.76rem; font-family: 'JetBrains Mono', monospace;">
-                <div style="display: flex; justify-content: space-between;">
-                    <span style="color: #64748B;">SELECTED:</span>
-                    <span style="color: #38BDF8; font-weight: 600;">{selected_model_name}</span>
-                </div>
-                <div style="display: flex; justify-content: space-between;">
-                    <span style="color: #64748B;">INPUT DIM:</span>
-                    <span style="color: #F8FAFC;">82 Features (80N + 2C)</span>
-                </div>
-                <div style="display: flex; justify-content: space-between;">
-                    <span style="color: #64748B;">ENCODED DIM:</span>
-                    <span style="color: #10B981; font-weight: 600;">92 Processed</span>
-                </div>
-                <div style="display: flex; justify-content: space-between;">
-                    <span style="color: #64748B;">CLASSES:</span>
-                    <span style="color: #F8FAFC;">12 Threat Types</span>
-                </div>
-                <div style="display: flex; justify-content: space-between;">
-                    <span style="color: #64748B;">SCORE TYPE:</span>
-                    <span style="color: #FBBF24;">{model_meta.get('score_type', 'Probability')}</span>
-                </div>
-                <div style="display: flex; justify-content: space-between;">
-                    <span style="color: #64748B;">VAL ACCURACY:</span>
-                    <span style="color: #10B981;">{model_meta.get('val_accuracy', 0)*100:.2f}%</span>
-                </div>
-                <div style="display: flex; justify-content: space-between;">
-                    <span style="color: #64748B;">RETRAINING:</span>
-                    <span style="color: #EF4444; font-weight: 600;">DISABLED (LOCKED)</span>
-                </div>
-            </div>
-            """,
-            unsafe_allow_html=True,
+    # Use dedicated 80-feature production pipeline when production dataset matches
+    if mode == "production" or (
+        not validate_input_data(raw_df, feature_info)["is_valid"]
+        and prod_status.get("success", False)
+        and validate_production_dataset(raw_df, prod_features)["is_valid"]
+    ):
+        t0 = time.perf_counter()
+        res_summary, down_df, y_true = predict_production_pipeline(
+            raw_df, prod_features, prod_scaler, prod_model
         )
-    else:
-        st.error("Failed to load model artifacts. Verify dashboard_models directory.")
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        if "Model Confidence" in res_summary.columns and "Prediction Score" not in res_summary.columns:
+            res_summary["Prediction Score"] = res_summary["Model Confidence"] + " (Prob)"
+        st.session_state.uploaded_df = raw_df
+        st.session_state.uploaded_filename = filename
+        st.session_state.results_summary = res_summary
+        st.session_state.download_df = down_df
+        st.session_state.active_model_name = "Production Decision Tree (80F)"
+        st.session_state.inference_ms = elapsed_ms
+        st.session_state.production_80f_note = (
+            "Loaded 80-feature numerical stream (proto & service omitted) via deployment_model/decision_tree_model.pkl."
+        )
+        st.session_state.eval_metrics = (
+            calculate_evaluation_metrics(y_true, res_summary["Predicted Attack"], class_names)
+            if y_true is not None
+            else None
+        )
+        return
 
-    st.markdown("</div>", unsafe_allow_html=True)
+    val_res = validate_input_data(raw_df, feature_info)
+    working_df = raw_df.copy()
+
+    if not val_res["is_valid"]:
+        missing_cols = val_res["missing_columns"]
+        cat_set = set(feature_info.get("categorical_features", []))
+        for col in missing_cols:
+            working_df[col] = "-" if col in cat_set else 0.0
+        st.session_state.missing_columns_detected = missing_cols
+
+    m_obj, m_meta = load_classifier_model(target_model_name)
+    t0 = time.perf_counter()
+    X_proc, y_true, _ = preprocess_data(working_df, feature_info, preprocessor)
+    res_summary, down_df = predict_with_model(m_obj, X_proc, working_df, m_meta)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+    st.session_state.uploaded_df = working_df
+    st.session_state.uploaded_filename = filename
+    st.session_state.results_summary = res_summary
+    st.session_state.download_df = down_df
+    st.session_state.active_model_name = target_model_name
+    st.session_state.inference_ms = elapsed_ms
+    st.session_state.eval_metrics = (
+        calculate_evaluation_metrics(y_true, res_summary["Predicted Attack"], class_names)
+        if y_true is not None
+        else None
+    )
+
+
+def build_all_models_benchmark_and_consensus(
+    active_df: Optional[pd.DataFrame],
+) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """Compute live latency, accuracy/precision/recall across all 5 models + consensus stats."""
+    # Use active dataset if valid; otherwise fall back to 120-flow labeled sample for live consensus/metrics
+    eval_df = active_df
+    if eval_df is None or not validate_input_data(eval_df, feature_info)["is_valid"]:
+        fallback_path = os.path.join(BASE_DIR, "sample_data", "sample_iot_traffic_all_classes.csv")
+        eval_df = pd.read_csv(fallback_path)
+
+    X_proc, y_true, _ = preprocess_data(eval_df, feature_info, preprocessor)
+    sizes = get_model_disk_sizes()
+    rows = []
+    pred_matrix: Dict[str, np.ndarray] = {}
+
+    for _, m_name in MODEL_DROPDOWN_OPTIONS:
+        m_obj, m_meta = load_classifier_model(m_name)
+        t0 = time.perf_counter()
+        res_df, _ = predict_with_model(m_obj, X_proc, eval_df, m_meta)
+        ms = (time.perf_counter() - t0) * 1000.0
+        pred_matrix[m_name] = res_df["Predicted Attack"].values
+
+        if y_true is not None:
+            em = calculate_evaluation_metrics(y_true, res_df["Predicted Attack"], class_names)
+            m_prec, m_rec, _, _ = precision_recall_fscore_support(
+                y_true, res_df["Predicted Attack"], average="macro", zero_division=0
+            )
+            prec_val = round(float(m_prec) * 100, 2)
+            rec_val = round(float(m_rec) * 100, 2)
+        else:
+            prec_val = round(m_meta["val_weighted_f1"] * 100, 2)
+            rec_val = round(m_meta["val_accuracy"] * 100, 2)
+
+        size_str, size_kb = sizes[m_name]
+        rows.append(
+            {
+                "Model": m_name,
+                "Short Label": "Decision Tree" if m_name == "Decision Tree" else m_name,
+                "Val Accuracy (%)": round(m_meta["val_accuracy"] * 100, 2),
+                "Macro F1 (%)": round(m_meta["val_macro_f1"] * 100, 2),
+                "Precision (%)": prec_val,
+                "Recall (%)": rec_val,
+                "File Size": size_str,
+                "Size (KB)": round(size_kb, 1),
+                "Batch Latency (ms)": round(ms, 2),
+                "Bubble Size": 26 if m_name == "Decision Tree" else 16,
+            }
+        )
+
+    df_preds = pd.DataFrame(pred_matrix)
+    n_flows = len(df_preds)
+    max_agree = df_preds.apply(lambda r: int(r.value_counts().iloc[0]), axis=1)
+    buckets = {
+        "5/5 Unanimous": int((max_agree == 5).sum()),
+        "4/5 Strong Majority": int((max_agree == 4).sum()),
+        "3/5 Split Majority": int((max_agree == 3).sum()),
+        "<=2/5 Divergent": int((max_agree <= 2).sum()),
+    }
+    consensus_rows = [
+        {
+            "Agreement": k,
+            "Flows": v,
+            "Pct Label": f"{v} ({(v / max(1, n_flows)) * 100:.0f}%)",
+        }
+        for k, v in buckets.items()
+        if v > 0
+    ]
+    return pd.DataFrame(rows), pd.DataFrame(consensus_rows)
+
 
 # -----------------------------------------------------------------------------
-# GLOBAL HEADER
+# 5. AUTO-LOAD DEFAULT SAMPLE ON INITIAL STARTUP
 # -----------------------------------------------------------------------------
-render_header(selected_model_name, model_meta)
+if all_artifacts_ready and not st.session_state.default_loaded:
+    default_path = os.path.join(BASE_DIR, "sample_data", "sample_iot_traffic_all_classes.csv")
+    if os.path.exists(default_path):
+        df_init = pd.read_csv(default_path)
+        execute_dataset_pipeline(
+            df_init, "sample_iot_traffic_all_classes.csv", selected_model_name, mode="benchmark"
+        )
+        st.session_state.last_dataset_key = DATASET_OPTIONS[0][0]
+        st.session_state.last_model_key = selected_model_name
+    st.session_state.default_loaded = True
 
-if not meta_status.get("success", False) or not prep_status.get("success", False) or not model_meta.get("success", False):
+
+# -----------------------------------------------------------------------------
+# 6. TOP COMMAND BAR & DROPDOWN CONTROLS
+# -----------------------------------------------------------------------------
+if st.session_state.get("pending_view"):
+    st.session_state.active_view = st.session_state.pop("pending_view")
+
+top_left, top_right = st.columns([4.7, 1.3], gap="medium")
+with top_left:
+    render_top_header_left(is_ready=all_artifacts_ready)
+with top_right:
+    st.markdown("<div style='height: 6px;'></div>", unsafe_allow_html=True)
+    if st.button("🏆 Why This Model Is Best", type="primary", width="stretch", key="btn_why_best_top"):
+        st.session_state.pending_view = VIEW_OPTIONS[1]
+        st.rerun()
+
+if not all_artifacts_ready:
     st.error(
-        f"🚨 **Deployment Artifacts Error:**\n\n"
-        f"Directory: `{DEFAULT_MODELS_DIR}`\n\n"
-        f"Feature Info: {meta_status.get('error') or 'OK'}\n\n"
-        f"Preprocessor: {prep_status.get('error') or 'OK'}\n\n"
-        f"Model: {model_meta.get('error') or 'OK'}"
+        f"Failed to load model artifacts from `{DEFAULT_MODELS_DIR}`: "
+        f"{meta_status.get('error') or prep_status.get('error') or model_meta.get('error')}"
     )
     st.stop()
 
-# -----------------------------------------------------------------------------
-# DYNAMIC MODEL SWITCHING DETECTION & EXECUTION
-# -----------------------------------------------------------------------------
-# If the user switches models and a dataset is already in session_state,
-# re-run the prediction pipeline immediately with the newly selected model!
-if st.session_state.uploaded_df is not None:
-    if st.session_state.active_model_name != selected_model_name:
-        with st.spinner(f"Switching engine to {selected_model_name} and re-evaluating telemetry..."):
-            X_proc, y_true, _ = preprocess_data(st.session_state.uploaded_df, feature_info, preprocessor)
-            res_summary, down_df = predict_with_model(
-                model_obj, X_proc, st.session_state.uploaded_df, model_meta
-            )
-            st.session_state.results_summary = res_summary
-            st.session_state.download_df = down_df
-            st.session_state.active_model_name = selected_model_name
-
-            # Recalculate metrics if Attack_type exists
-            if y_true is not None:
-                st.session_state.eval_metrics = calculate_evaluation_metrics(
-                    y_true, res_summary["Predicted Attack"], class_names
-                )
-            else:
-                st.session_state.eval_metrics = None
-
-
-# =============================================================================
-# PAGE 1: OVERVIEW
-# =============================================================================
-if nav_page == "Overview":
-    st.markdown("### 📊 Cyber Threat Situational Overview")
-    st.markdown(
-        f"High-level telemetry and intrusion threat breakdown powered by the **{selected_model_name}** engine."
+# Clean Dropdown Control Bar
+ctrl_model, ctrl_data = st.columns([1, 1], gap="medium")
+with ctrl_model:
+    model_label = st.selectbox(
+        "Active ML Classifier",
+        options=[lbl for lbl, _ in MODEL_DROPDOWN_OPTIONS],
+        key="model_choice_label",
     )
+    selected_model_name = MODEL_LABEL_TO_KEY[model_label]
+    model_obj, model_meta = load_classifier_model(selected_model_name)
 
-    has_data = st.session_state.results_summary is not None
-    results = st.session_state.results_summary
+with ctrl_data:
+    dataset_label = st.selectbox(
+        "Traffic Dataset Source",
+        options=[lbl for lbl, _, _ in DATASET_OPTIONS],
+        key="dataset_choice_label",
+    )
+    dataset_fname, dataset_mode = DATASET_LABEL_TO_INFO[dataset_label]
 
-    col1, col2, col3, col4, col5, col6 = st.columns(6)
+# Custom CSV Uploader when "Upload Custom CSV" is chosen
+if dataset_mode == "upload":
+    custom_file = st.file_uploader(
+        "Upload RT-IoT2022 Network Flow CSV (82 features; optional Attack_type)",
+        type=["csv"],
+        key="custom_csv_uploader",
+    )
+    if custom_file is not None and (
+        st.session_state.uploaded_filename != custom_file.name
+        or st.session_state.last_model_key != selected_model_name
+    ):
+        try:
+            df_custom = pd.read_csv(custom_file)
+            execute_dataset_pipeline(df_custom, custom_file.name, selected_model_name, mode="benchmark")
+            st.session_state.last_dataset_key = f"upload::{custom_file.name}"
+            st.session_state.last_model_key = selected_model_name
+        except Exception as exc:
+            st.error(f"Could not read CSV file: {exc}")
+else:
+    # Auto-execute when dataset preset or active model changes
+    if (
+        st.session_state.last_dataset_key != dataset_label
+        or st.session_state.last_model_key != selected_model_name
+    ):
+        preset_path = os.path.join(BASE_DIR, "sample_data", dataset_fname)
+        if os.path.exists(preset_path):
+            df_preset = pd.read_csv(preset_path)
+            execute_dataset_pipeline(df_preset, dataset_fname, selected_model_name, mode=dataset_mode)
+            st.session_state.last_dataset_key = dataset_label
+            st.session_state.last_model_key = selected_model_name
 
-    if has_data:
-        total_flows = len(results)
-        threat_count = int(results["Threat Level"].isin(["Critical", "High", "Medium"]).sum())
-        threat_pct = (threat_count / total_flows) * 100
-        safe_count = total_flows - threat_count
-        score_type_label = model_meta.get("score_type", "Probability")
+# View Navigation Strip
+active_view = st.radio(
+    "Dashboard View",
+    options=VIEW_OPTIONS,
+    horizontal=True,
+    key="active_view",
+    label_visibility="collapsed",
+)
+st.markdown("<div style='height: 6px;'></div>", unsafe_allow_html=True)
 
-        with col1:
-            render_kpi_card("Total Network Flows", f"{total_flows:,}", "Active batch records", "#38BDF8")
-        with col2:
-            render_kpi_card("Detected Threats", f"{threat_count:,}", "Attacks classified", "#EF4444")
-        with col3:
-            render_kpi_card("Normal / Baseline Flows", f"{safe_count:,}", "Benign baseline", "#10B981")
-        with col4:
-            render_kpi_card("Threat Ratio", f"{threat_pct:.1f}%", "Of total traffic", "#F97316")
-        with col5:
-            render_kpi_card("Selected Model", selected_model_name, f"Scoring: {score_type_label}", "#8B5CF6")
-        with col6:
-            render_kpi_card("Attack Classes", f"{len(class_names)} Classes", "RT-IoT2022 taxonomy", "#06B6D4")
-    else:
-        # Initial Overview State (Before CSV is uploaded)
-        with col1:
-            render_kpi_card("Total Network Flows", "0 Flows", "Upload CSV to evaluate", "#38BDF8")
-        with col2:
-            render_kpi_card("Detected Threats", "—", "Awaiting ingestion", "#EF4444")
-        with col3:
-            render_kpi_card("Active Model", selected_model_name, f"Val Acc: {model_meta['val_accuracy']*100:.2f}%", "#10B981")
-        with col4:
-            render_kpi_card("Validation Macro F1", f"{model_meta['val_macro_f1']*100:.2f}%", "Unweighted benchmark", "#F97316")
-        with col5:
-            render_kpi_card("Input Schema", "82 Features", "80 Num + 2 Cat (proto, service)", "#8B5CF6")
-        with col6:
-            render_kpi_card("Attack Classes", f"{len(class_names)} Types", "Critical, High & Med", "#06B6D4")
 
-        st.caption(
-            "ℹ️ *Note: Above baseline KPI metrics display the active model's validation benchmarks. Upload a CSV in Threat Detection to see live telemetry.*"
+# =============================================================================
+# VIEW 1: LIVE TRAFFIC ANALYSIS & DATA INSIGHTS
+# =============================================================================
+if active_view == VIEW_OPTIONS[0]:
+    res_df = st.session_state.results_summary
+    raw_df = st.session_state.uploaded_df
+
+    if st.session_state.missing_columns_detected:
+        render_missing_feature_banner(
+            st.session_state.missing_columns_detected,
+            st.session_state.uploaded_filename or "dataset.csv",
+        )
+    elif st.session_state.production_80f_note:
+        st.markdown(
+            f'<div class="light-amber-banner" style="background:#EFF6FF; border-color:#BFDBFE; color:#1E40AF;">'
+            f'ℹ️ <b>Production 80-Feature Stream:</b> {st.session_state.production_80f_note}</div>',
+            unsafe_allow_html=True,
         )
 
-    st.markdown("<div style='height: 16px;'></div>", unsafe_allow_html=True)
+    if res_df is not None and raw_df is not None:
+        summary = render_view1_kpis(
+            res_df,
+            MODEL_REGISTRY.get(st.session_state.active_model_name, model_meta),
+            st.session_state.inference_ms,
+        )
+        render_understand_traffic_card(
+            raw_df, res_df, st.session_state.active_model_name, summary
+        )
 
-    # Operational Charts or Overview Snapshot
-    if has_data:
-        c_left, c_right = st.columns([3, 2])
+        # Two Side-by-Side Interactive Plotly Charts
+        c_left, c_right = st.columns([1.05, 1], gap="large")
         with c_left:
-            st.plotly_chart(plot_threat_distribution(results, selected_model_name), use_container_width=True)
+            st.plotly_chart(
+                plot_traffic_class_horizontal(res_df),
+                use_container_width=True,
+                key="v1_class_bar",
+            )
         with c_right:
-            st.plotly_chart(plot_threat_level_donut(results), use_container_width=True)
-    else:
-        col_arch, col_quick = st.columns([3, 2])
-        with col_arch:
-            st.markdown(
-                """
-                <div class="soc-card">
-                    <div style="font-size: 0.95rem; font-weight: 700; color: #F8FAFC; margin-bottom: 12px; display: flex; align-items: center; gap: 8px;">
-                        <span>⚙️</span> Production Multi-Model Inference Architecture
-                    </div>
-                    <div style="font-size: 0.85rem; color: #CBD5E1; line-height: 1.6;">
-                        The dashboard connects directly to the pre-trained, frozen machine-learning pipeline:
-                    </div>
-                    <div style="margin-top: 14px; padding: 12px; background: rgba(15, 23, 42, 0.7); border-radius: 8px; font-family: 'JetBrains Mono', monospace; font-size: 0.8rem; color: #38BDF8;">
-                        Raw Network Flow CSV / Input Form<br>
-                        &nbsp;&nbsp;&nbsp;&nbsp;↓<br>
-                        Schema Validation (Verifies 80 numeric + 2 categorical features)<br>
-                        &nbsp;&nbsp;&nbsp;&nbsp;↓<br>
-                        Extract Ground Truth (If Attack_type exists, isolate for evaluation)<br>
-                        &nbsp;&nbsp;&nbsp;&nbsp;↓<br>
-                        ColumnTransformer (StandardScaler for 80 num + OneHotEncoder for proto/service)<br>
-                        &nbsp;&nbsp;&nbsp;&nbsp;↓<br>
-                        Processed Feature Space (Exact 92 features)<br>
-                        &nbsp;&nbsp;&nbsp;&nbsp;↓<br>
-                        Selected Trained Model (.predict on X_processed)<br>
-                        &nbsp;&nbsp;&nbsp;&nbsp;↓<br>
-                        Threat Severity Mapping (Critical / High / Medium) & Telemetry
-                    </div>
-                </div>
-                """,
-                unsafe_allow_html=True,
-            )
-        with col_quick:
-            st.markdown(
-                """
-                <div class="soc-card">
-                    <div style="font-size: 0.95rem; font-weight: 700; color: #F8FAFC; margin-bottom: 12px;">
-                        ⚡ Quick Evaluation Presets
-                    </div>
-                    <div style="font-size: 0.82rem; color: #CBD5E1; line-height: 1.5; margin-bottom: 16px;">
-                        Evaluate all 5 machine learning models immediately using pre-packaged RT-IoT2022 verification samples:
-                    </div>
-                """,
-                unsafe_allow_html=True,
-            )
-
-            sample_labeled = os.path.join(BASE_DIR, "sample_data", "sample_iot_traffic_all_classes.csv")
-            sample_unlabeled = os.path.join(BASE_DIR, "sample_data", "sample_iot_traffic_unlabeled.csv")
-
-            if os.path.exists(sample_labeled):
-                if st.button("🚀 Load Labeled Multi-Class Sample (120 Flows)"):
-                    df_sample = pd.read_csv(sample_labeled)
-                    st.session_state.uploaded_df = df_sample
-                    st.session_state.uploaded_filename = "sample_iot_traffic_all_classes.csv"
-                    X_proc, y_true, _ = preprocess_data(df_sample, feature_info, preprocessor)
-                    res_summary, down_df = predict_with_model(model_obj, X_proc, df_sample, model_meta)
-                    st.session_state.results_summary = res_summary
-                    st.session_state.download_df = down_df
-                    st.session_state.active_model_name = selected_model_name
-                    st.session_state.eval_metrics = calculate_evaluation_metrics(
-                        y_true, res_summary["Predicted Attack"], class_names
-                    )
-                    st.success("✓ Loaded labeled dataset with all 12 classes! View evaluation metrics in Threat Detection.")
-                    st.rerun()
-
-            if os.path.exists(sample_unlabeled):
-                if st.button("🧪 Load Unlabeled Operational Traffic (120 Flows)"):
-                    df_unlab = pd.read_csv(sample_unlabeled)
-                    st.session_state.uploaded_df = df_unlab
-                    st.session_state.uploaded_filename = "sample_iot_traffic_unlabeled.csv"
-                    X_proc, _, _ = preprocess_data(df_unlab, feature_info, preprocessor)
-                    res_summary, down_df = predict_with_model(model_obj, X_proc, df_unlab, model_meta)
-                    st.session_state.results_summary = res_summary
-                    st.session_state.download_df = down_df
-                    st.session_state.active_model_name = selected_model_name
-                    st.session_state.eval_metrics = None
-                    st.success("✓ Loaded unlabeled dataset! Prediction pipeline executed.")
-                    st.rerun()
-
-            st.markdown("</div>", unsafe_allow_html=True)
-
-    # Model Performance Preview Card on Overview
-    st.markdown("#### 🎯 Active Model Benchmark Snapshot")
-    c_m1, c_m2, c_m3, c_m4 = st.columns(4)
-    with c_m1:
-        render_kpi_card("Validation Accuracy", f"{model_meta['val_accuracy']*100:.2f}%", f"{selected_model_name} validation", "#10B981")
-    with c_m2:
-        render_kpi_card("Weighted F1-Score", f"{model_meta['val_weighted_f1']*100:.2f}%", "Support-adjusted", "#38BDF8")
-    with c_m3:
-        render_kpi_card("Macro F1-Score", f"{model_meta['val_macro_f1']*100:.2f}%", "Unweighted cross-class", "#F97316")
-    with c_m4:
-        best_str = "YES — Production Model" if model_meta.get("is_best", False) else "Comparative Baseline"
-        render_kpi_card("Top Performer", best_str, "Benchmark ranking", "#8B5CF6")
-
-
-# =============================================================================
-# PAGE 2: THREAT DETECTION
-# =============================================================================
-elif nav_page == "Threat Detection":
-    st.markdown("### 🔍 Threat Detection Engine")
-    st.markdown(
-        f"Active Model: **{selected_model_name}** ({model_meta['description']}). "
-        f"Input Mode: **{input_mode}**."
-    )
-
-    # -------------------------------------------------------------------------
-    # MODE A: UPLOAD CSV
-    # -------------------------------------------------------------------------
-    if input_mode == "Upload CSV":
-        st.markdown("#### 1. Ingest Network Traffic Dataset")
-        col_up1, col_up2 = st.columns([3, 1])
-
-        with col_up1:
-            uploaded_file = st.file_uploader(
-                "Upload Network Flow CSV (82 Features + Optional Attack_type)",
-                type=["csv"],
-                key="threat_csv_uploader",
-                help="CSV containing 80 numerical features and proto/service. Attack_type is optional for evaluation.",
-            )
-        with col_up2:
-            st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
-            sample_labeled = os.path.join(BASE_DIR, "sample_data", "sample_iot_traffic_all_classes.csv")
-            if os.path.exists(sample_labeled):
-                if st.button("🧪 Use Sample 12-Class Dataset"):
-                    df_sample = pd.read_csv(sample_labeled)
-                    st.session_state.uploaded_df = df_sample
-                    st.session_state.uploaded_filename = "sample_iot_traffic_all_classes.csv"
-                    X_proc, y_true, _ = preprocess_data(df_sample, feature_info, preprocessor)
-                    res_summary, down_df = predict_with_model(model_obj, X_proc, df_sample, model_meta)
-                    st.session_state.results_summary = res_summary
-                    st.session_state.download_df = down_df
-                    st.session_state.active_model_name = selected_model_name
-                    st.session_state.eval_metrics = calculate_evaluation_metrics(
-                        y_true, res_summary["Predicted Attack"], class_names
-                    )
-                    st.rerun()
-
-        if uploaded_file is not None:
-            try:
-                raw_df = pd.read_csv(uploaded_file)
-                st.session_state.uploaded_df = raw_df
-                st.session_state.uploaded_filename = uploaded_file.name
-            except Exception as e:
-                st.error(f"Error reading CSV file: {str(e)}")
-
-        # Validate and Process
-        if st.session_state.uploaded_df is not None:
-            current_df = st.session_state.uploaded_df
-            val_res = validate_input_data(current_df, feature_info)
-
-            st.markdown("---")
-            st.markdown("#### 2. Schema Audit & Compatibility Check")
-
-            v1, v2, v3, v4, v5 = st.columns(5)
-            with v1:
-                st.metric("Total Rows", f"{val_res['rows']:,}")
-            with v2:
-                st.metric("Total Columns", val_res["cols"])
-            with v3:
-                st.metric("Required Features", f"{len(val_res['present_columns'])} / 82")
-            with v4:
-                st.metric("Missing Columns", len(val_res["missing_columns"]))
-            with v5:
-                gt_text = "PRESENT (Evaluating)" if val_res["has_ground_truth"] else "ABSENT (Prediction Only)"
-                st.metric("Ground Truth (Attack_type)", gt_text)
-
-            if not val_res["is_valid"]:
-                st.error(
-                    f"✗ Dataset is incompatible: Missing **{len(val_res['missing_columns'])}** required features. "
-                    "Prediction halted to prevent silent column mismatch."
-                )
-                with st.expander("🚨 View Missing Columns List", expanded=True):
-                    st.write(val_res["missing_columns"])
-            else:
-                st.markdown(
-                    """
-                    <div style="background: rgba(16, 185, 129, 0.15); border: 1px solid #10B981; border-radius: 8px; padding: 12px 18px; color: #34D399; font-weight: 600; margin: 12px 0;">
-                        ✓ Dataset validated: All 82 required features (80 numerical + proto + service) present.
-                    </div>
-                    """,
-                    unsafe_allow_html=True,
-                )
-
-                if len(val_res["extra_columns"]) > 0:
-                    with st.expander(f"ℹ️ {len(val_res['extra_columns'])} Non-required columns ignored safely"):
-                        st.write(val_res["extra_columns"])
-
-                # Run Prediction Button
-                if st.button(f"🚀 Classify Network Flows with {selected_model_name}", key="btn_run_detection"):
-                    with st.spinner(f"Executing ColumnTransformer and {selected_model_name} inference..."):
-                        X_proc, y_true, _ = preprocess_data(current_df, feature_info, preprocessor)
-                        res_summary, down_df = predict_with_model(
-                            model_obj, X_proc, current_df, model_meta
-                        )
-                        st.session_state.results_summary = res_summary
-                        st.session_state.download_df = down_df
-                        st.session_state.active_model_name = selected_model_name
-
-                        if y_true is not None:
-                            st.session_state.eval_metrics = calculate_evaluation_metrics(
-                                y_true, res_summary["Predicted Attack"], class_names
-                            )
-                        else:
-                            st.session_state.eval_metrics = None
-
-                    st.success(f"✓ Classification complete! Processed {len(res_summary):,} network flows.")
-                    st.rerun()
-
-        # Display Results & Ground Truth Evaluation
-        if st.session_state.results_summary is not None:
-            st.markdown("---")
-            st.markdown(f"#### 3. Classification Results (`{st.session_state.uploaded_filename}` via {selected_model_name})")
-
-            # Ground Truth Evaluation Section (Only if Attack_type exists)
-            if st.session_state.eval_metrics is not None:
-                em = st.session_state.eval_metrics
-                st.markdown(
-                    """
-                    <div style="background: rgba(14, 165, 233, 0.12); border-left: 4px solid #38BDF8; padding: 12px 18px; border-radius: 6px; margin-bottom: 16px;">
-                        <span style="font-weight: 700; color: #38BDF8;">Ground-Truth Evaluation Detected:</span>
-                        <span style="color: #CBD5E1; margin-left: 8px;">
-                            The uploaded CSV includes <code>Attack_type</code>. Displaying empirical classification metrics and confusion matrix.
-                        </span>
-                    </div>
-                    """,
-                    unsafe_allow_html=True,
-                )
-
-                # Metrics Row
-                m1, m2, m3, m4, m5 = st.columns(5)
-                with m1:
-                    render_kpi_card("Batch Accuracy", f"{em['accuracy']*100:.2f}%", "Overall accuracy", "#10B981")
-                with m2:
-                    render_kpi_card("Weighted Precision", f"{em['weighted_precision']*100:.2f}%", "Support-adjusted", "#38BDF8")
-                with m3:
-                    render_kpi_card("Weighted Recall", f"{em['weighted_recall']*100:.2f}%", "Support-adjusted", "#3B82F6")
-                with m4:
-                    render_kpi_card("Weighted F1", f"{em['weighted_f1']*100:.2f}%", "Harmonic mean", "#8B5CF6")
-                with m5:
-                    render_kpi_card("Macro F1-Score", f"{em['macro_f1']*100:.2f}%", "Unweighted 12 classes", "#F97316")
-
-                # Confusion Matrix & Classification Report Tabs
-                tab_cm, tab_rep = st.tabs(["Confusion Matrix Heatmap", "Detailed Classification Report"])
-                with tab_cm:
-                    st.plotly_chart(
-                        plot_confusion_matrix_heatmap(em["confusion_matrix"], class_names, selected_model_name),
-                        use_container_width=True,
-                    )
-                with tab_rep:
-                    st.dataframe(em["classification_report_df"], use_container_width=True, hide_index=True)
-
-            else:
-                st.markdown(
-                    """
-                    <div style="background: rgba(100, 116, 139, 0.15); border-left: 4px solid #94A3B8; padding: 12px 18px; border-radius: 6px; margin-bottom: 16px;">
-                        <span style="font-weight: 700; color: #94A3B8;">Operational Mode (Unlabeled Data):</span>
-                        <span style="color: #CBD5E1; margin-left: 8px;">
-                            <code>Attack_type</code> is absent from input data. Model is performing real-time threat classification.
-                        </span>
-                    </div>
-                    """,
-                    unsafe_allow_html=True,
-                )
-
-            # Quick Visual Overview
-            c_dist1, c_dist2 = st.columns([3, 2])
-            with c_dist1:
-                st.plotly_chart(
-                    plot_threat_distribution(st.session_state.results_summary, selected_model_name),
-                    use_container_width=True,
-                )
-            with c_dist2:
-                st.plotly_chart(
-                    plot_threat_level_donut(st.session_state.results_summary),
-                    use_container_width=True,
-                )
-
-    # -------------------------------------------------------------------------
-    # MODE B: SINGLE FLOW DETECTION
-    # -------------------------------------------------------------------------
-    elif input_mode == "Single Flow Detection":
-        st.markdown("#### Single Flow Inspection Form")
-        st.markdown(
-            "Input individual network-flow attributes to evaluate through the selected machine-learning model."
-        )
-
-        col_form, col_result = st.columns([1, 1])
-
-        sample_single_path = os.path.join(BASE_DIR, "sample_data", "sample_single_flow.csv")
-        sample_single_data = {}
-        if os.path.exists(sample_single_path):
-            sample_single_data = pd.read_csv(sample_single_path).iloc[0].to_dict()
-
-        with col_form:
-            st.markdown("##### 📝 Flow Parameters (80 Numerical + 2 Categorical)")
-
-            if st.button("🧪 Pre-fill with Sample Flow Data"):
-                st.session_state.prefill_data = sample_single_data
-                st.success("✓ Pre-filled form with sample IoT flow attributes!")
-
-            prefill = st.session_state.get("prefill_data", sample_single_data)
-
-            # Form inputs
-            with st.form("single_flow_form"):
-                col_c1, col_c2 = st.columns(2)
-                with col_c1:
-                    proto_val = st.selectbox(
-                        "Protocol (proto)",
-                        options=PROTO_OPTIONS,
-                        index=PROTO_OPTIONS.index(str(prefill.get("proto", "tcp")).lower())
-                        if str(prefill.get("proto", "tcp")).lower() in PROTO_OPTIONS
-                        else 0,
-                    )
-                with col_c2:
-                    service_val = st.selectbox(
-                        "Service (service)",
-                        options=SERVICE_OPTIONS,
-                        index=SERVICE_OPTIONS.index(str(prefill.get("service", "-")).lower())
-                        if str(prefill.get("service", "-")).lower() in SERVICE_OPTIONS
-                        else 0,
-                    )
-
-                # Tabs for numerical inputs
-                tab_port, tab_pkts, tab_flags, tab_payload = st.tabs([
-                    "Ports & Duration",
-                    "Packets & Rates",
-                    "TCP Flags & Windows",
-                    "Payload & Timing",
-                ])
-
-                num_inputs = {}
-                with tab_port:
-                    cp1, cp2 = st.columns(2)
-                    with cp1:
-                        num_inputs["id.orig_p"] = st.number_input("Source Port (id.orig_p)", value=float(prefill.get("id.orig_p", 54321.0)))
-                        num_inputs["id.resp_p"] = st.number_input("Destination Port (id.resp_p)", value=float(prefill.get("id.resp_p", 80.0)))
-                    with cp2:
-                        num_inputs["flow_duration"] = st.number_input("Flow Duration (sec)", value=float(prefill.get("flow_duration", 0.05)))
-                        num_inputs["down_up_ratio"] = st.number_input("Down/Up Ratio", value=float(prefill.get("down_up_ratio", 0.0)))
-
-                with tab_pkts:
-                    cpk1, cpk2 = st.columns(2)
-                    with cpk1:
-                        num_inputs["fwd_pkts_tot"] = st.number_input("Fwd Packets Total", value=float(prefill.get("fwd_pkts_tot", 5.0)))
-                        num_inputs["bwd_pkts_tot"] = st.number_input("Bwd Packets Total", value=float(prefill.get("bwd_pkts_tot", 0.0)))
-                        num_inputs["fwd_data_pkts_tot"] = st.number_input("Fwd Data Packets", value=float(prefill.get("fwd_data_pkts_tot", 0.0)))
-                    with cpk2:
-                        num_inputs["fwd_pkts_per_sec"] = st.number_input("Fwd Packets / sec", value=float(prefill.get("fwd_pkts_per_sec", 100.0)))
-                        num_inputs["bwd_pkts_per_sec"] = st.number_input("Bwd Packets / sec", value=float(prefill.get("bwd_pkts_per_sec", 0.0)))
-                        num_inputs["flow_pkts_per_sec"] = st.number_input("Flow Packets / sec", value=float(prefill.get("flow_pkts_per_sec", 100.0)))
-
-                with tab_flags:
-                    cf1, cf2 = st.columns(2)
-                    with cf1:
-                        num_inputs["flow_SYN_flag_count"] = st.number_input("SYN Flags", value=float(prefill.get("flow_SYN_flag_count", 1.0)))
-                        num_inputs["flow_FIN_flag_count"] = st.number_input("FIN Flags", value=float(prefill.get("flow_FIN_flag_count", 0.0)))
-                        num_inputs["fwd_PSH_flag_count"] = st.number_input("PSH Flags", value=float(prefill.get("fwd_PSH_flag_count", 0.0)))
-                        num_inputs["fwd_URG_flag_count"] = st.number_input("URG Flags", value=float(prefill.get("fwd_URG_flag_count", 0.0)))
-                    with cf2:
-                        num_inputs["fwd_init_window_size"] = st.number_input("Fwd Init Window Size", value=float(prefill.get("fwd_init_window_size", 1024.0)))
-                        num_inputs["fwd_last_window_size"] = st.number_input("Fwd Last Window Size", value=float(prefill.get("fwd_last_window_size", 1024.0)))
-                        num_inputs["fwd_header_size_tot"] = st.number_input("Fwd Header Size Total", value=float(prefill.get("fwd_header_size_tot", 160.0)))
-                        num_inputs["fwd_header_size_min"] = st.number_input("Fwd Header Size Min", value=float(prefill.get("fwd_header_size_min", 32.0)))
-
-                with tab_payload:
-                    cpl1, cpl2 = st.columns(2)
-                    with cpl1:
-                        num_inputs["flow_pkts_payload.avg"] = st.number_input("Flow Payload Avg", value=float(prefill.get("flow_pkts_payload.avg", 0.0)))
-                        num_inputs["flow_pkts_payload.max"] = st.number_input("Flow Payload Max", value=float(prefill.get("flow_pkts_payload.max", 0.0)))
-                        num_inputs["flow_pkts_payload.min"] = st.number_input("Flow Payload Min", value=float(prefill.get("flow_pkts_payload.min", 0.0)))
-                    with cpl2:
-                        num_inputs["flow_iat.avg"] = st.number_input("Flow IAT Avg", value=float(prefill.get("flow_iat.avg", 0.001)))
-                        num_inputs["flow_iat.min"] = st.number_input("Flow IAT Min", value=float(prefill.get("flow_iat.min", 0.0001)))
-                        num_inputs["payload_bytes_per_second"] = st.number_input("Payload Bytes / sec", value=float(prefill.get("payload_bytes_per_second", 0.0)))
-
-                # Populate remaining numerical features with defaults from prefill
-                for feat in feature_info.get("numeric_features", []):
-                    if feat not in num_inputs:
-                        num_inputs[feat] = float(prefill.get(feat, 0.0))
-
-                submit_btn = st.form_submit_button("⚡ DETECT THREAT")
-
-            if submit_btn:
-                flow_payload = num_inputs.copy()
-                flow_payload["proto"] = proto_val
-                flow_payload["service"] = service_val
-
-                single_res = predict_single_flow(
-                    flow_payload, feature_info, preprocessor, model_obj, model_meta
-                )
-                st.session_state.single_flow_result = single_res
-
-        with col_result:
-            st.markdown("##### 🛡️ Threat Assessment Verdict")
-            if st.session_state.single_flow_result is not None:
-                sr = st.session_state.single_flow_result
-                threat_level = sr["threat_level"]
-                pred_class = sr["prediction"]
-                disp_name = sr["display_name"]
-                score_display = sr["score_display"]
-                profile = sr["profile"]
-
-                alert_box_class = f"threat-alert-{threat_level.lower()}"
-                badge_html = render_threat_badge(threat_level)
-
-                st.markdown(
-                    f"""
-                    <div class="threat-alert-box {alert_box_class}">
-                        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
-                            <span style="font-size: 0.8rem; font-weight: 700; color: #94A3B8; text-transform: uppercase;">
-                                CLASSIFIER: {selected_model_name.upper()}
-                            </span>
-                            {badge_html}
-                        </div>
-                        <div style="font-family: 'JetBrains Mono', monospace; font-size: 1.6rem; font-weight: 800; color: #FFFFFF; margin-bottom: 2px;">
-                            {pred_class}
-                        </div>
-                        <div style="font-size: 1.05rem; font-weight: 600; color: #38BDF8; margin-bottom: 12px;">
-                            {disp_name}
-                        </div>
-                        <div style="display: flex; gap: 20px; font-family: 'JetBrains Mono', monospace; font-size: 0.85rem; color: #CBD5E1; border-top: 1px solid rgba(255,255,255,0.1); padding-top: 10px;">
-                            <div>
-                                <span style="color: #64748B;">THREAT LEVEL:</span>
-                                <span style="font-weight: 700; color: {THREAT_COLORS.get(threat_level, '#F8FAFC')};"> {threat_level.upper()}</span>
-                            </div>
-                            <div>
-                                <span style="color: #64748B;">PREDICTION SCORE:</span>
-                                <span style="font-weight: 700; color: #10B981;"> {score_display}</span>
-                            </div>
-                        </div>
-                    </div>
-                    """,
-                    unsafe_allow_html=True,
-                )
-
-                # Top 3 Candidates
-                if sr["top_3"]:
-                    st.markdown("###### Top Candidate Class Scores")
-                    for cand in sr["top_3"]:
-                        c1, c2 = st.columns([3, 1])
-                        with c1:
-                            if sr["is_proba"]:
-                                st.progress(float(cand["val"]))
-                            st.caption(f"{cand['display']} (`{cand['class']}`)")
-                        with c2:
-                            st.markdown(
-                                f"<div style='font-family: monospace; font-size: 0.95rem; font-weight: 700; color: #38BDF8;'>{cand['score_text']}</div>",
-                                unsafe_allow_html=True,
-                            )
-
-                # Remediation
-                st.markdown(
-                    f"""
-                    <div class="soc-card" style="margin-top: 14px;">
-                        <div style="font-size: 0.78rem; font-weight: 700; color: #94A3B8; text-transform: uppercase;">
-                            SOC MITRE ATT&CK & MITIGATION
-                        </div>
-                        <div style="font-size: 0.85rem; margin-top: 4px; color: #F8FAFC;">
-                            <b>Category:</b> {profile['category']} &nbsp;|&nbsp; <b>ID:</b> <code>{profile['mitre_id']}</code>
-                        </div>
-                        <div style="font-size: 0.82rem; margin-top: 4px; color: #CBD5E1;">
-                            <b>Description:</b> {profile['desc']}
-                        </div>
-                        <div style="font-size: 0.82rem; margin-top: 4px; color: #34D399;">
-                            <b>Recommended SOC Action:</b> {profile['mitigation']}
-                        </div>
-                    </div>
-                    """,
-                    unsafe_allow_html=True,
-                )
-            else:
-                st.markdown(
-                    """
-                    <div class="soc-card" style="text-align: center; padding: 40px 20px;">
-                        <div style="font-size: 2.5rem; margin-bottom: 12px;">🛡️</div>
-                        <div style="font-size: 1.05rem; font-weight: 600; color: #F8FAFC;">
-                            Awaiting Flow Parameters
-                        </div>
-                        <div style="font-size: 0.85rem; color: #94A3B8; margin-top: 6px;">
-                            Click <b>Pre-fill with Sample Flow Data</b> and press <b>DETECT THREAT</b> to classify.
-                        </div>
-                    </div>
-                    """,
-                    unsafe_allow_html=True,
-                )
-
-
-# =============================================================================
-# PAGE 3: MODEL ANALYSIS
-# =============================================================================
-elif nav_page == "Model Analysis":
-    st.markdown("### 🏆 Comparative Model Benchmark & Analysis")
-    st.markdown(
-        "Empirical validation performance comparison across all 5 trained machine learning models "
-        "on the RT-IoT2022 validation set."
-    )
-
-    # Highlight Banner for Selected Production Model
-    st.markdown(
-        """
-        <div style="background: rgba(16, 185, 129, 0.12); border-left: 4px solid #10B981; padding: 14px 20px; border-radius: 8px; margin-bottom: 20px;">
-            <div style="font-weight: 700; color: #34D399; font-size: 0.95rem;">
-                ✓ Decision Tree Selected as Top Production Classifier
-            </div>
-            <div style="font-size: 0.86rem; color: #CBD5E1; margin-top: 4px;">
-                The <b>Decision Tree</b> achieved the strongest validation performance among all evaluated models with <b>99.75% Accuracy</b> and <b>96.94% Macro F1-Score</b>, demonstrating superior sensitivity on rare attack vectors without requiring prohibitive inference compute.
-            </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-    # Grouped Bar Chart
-    st.plotly_chart(plot_model_comparison_bar(), use_container_width=True)
-
-    # Detailed Table
-    st.markdown("#### 📋 Experimental Validation Performance Table")
-    df_comp = pd.DataFrame(VALIDATION_BENCHMARK_DATA)
-    df_disp = df_comp.copy()
-    df_disp["Accuracy"] = df_disp["Accuracy"].apply(lambda v: f"{v*100:.2f}%")
-    df_disp["Weighted F1"] = df_disp["Weighted F1"].apply(lambda v: f"{v*100:.2f}%")
-    df_disp["Macro F1"] = df_disp["Macro F1"].apply(lambda v: f"{v*100:.2f}%")
-    st.table(df_disp)
-
-    # Model In-Depth Discussion Cards
-    col_d1, col_d2 = st.columns(2)
-    with col_d1:
-        st.markdown(
-            """
-            <div class="soc-card">
-                <div style="font-weight: 700; color: #38BDF8; margin-bottom: 8px;">
-                    1. Decision Tree vs K-Nearest Neighbors (KNN)
-                </div>
-                <div style="font-size: 0.83rem; color: #CBD5E1; line-height: 1.6;">
-                    KNN achieved competitive accuracy (99.68%) and Macro F1 (95.90%), but requires storing the entire training set in memory (61.4 MB artifact) and computes pairwise Euclidean distances for every test query. The Decision Tree executes splits in microseconds, making it vastly superior for real-time line-rate IoT SOC monitoring.
-                </div>
-            </div>
-            <div class="soc-card">
-                <div style="font-weight: 700; color: #38BDF8; margin-bottom: 8px;">
-                    2. Linear Classifiers (Logistic Regression & LinearSVC)
-                </div>
-                <div style="font-size: 0.83rem; color: #CBD5E1; line-height: 1.6;">
-                    Both Logistic Regression (81.19% Macro F1) and SVM (83.45% Macro F1) attained high overall accuracy (>98.6%) because of the dominant <code>DOS_SYN_Hping</code> class, but struggled on minority classes (e.g. <code>Wipro_bulb</code> and stealth scans) due to non-linear boundary constraints in the feature space.
-                </div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-    with col_d2:
-        st.markdown(
-            """
-            <div class="soc-card">
-                <div style="font-weight: 700; color: #38BDF8; margin-bottom: 8px;">
-                    3. Naive Bayes Limitations
-                </div>
-                <div style="font-size: 0.83rem; color: #CBD5E1; line-height: 1.6;">
-                    Gaussian Naive Bayes achieved 90.11% accuracy but a poor Macro F1 of only 58.86%. Network flow features exhibit extreme collinearity (e.g., packet rates, byte totals, duration), violating Naive Bayes' fundamental class-conditional independence assumption.
-                </div>
-            </div>
-            <div class="soc-card">
-                <div style="font-weight: 700; color: #38BDF8; margin-bottom: 8px;">
-                    4. Evaluation Setting Note
-                </div>
-                <div style="font-size: 0.83rem; color: #CBD5E1; line-height: 1.6;">
-                    All 5 models were trained on 82 original features transformed via <code>preprocessor.pkl</code> into 92 processed dimensions. In-dashboard model switching tests real inference behavior across the exact same preprocessed data.
-                </div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-
-
-# =============================================================================
-# PAGE 4: BATCH ANALYSIS
-# =============================================================================
-elif nav_page == "Batch Analysis":
-    st.markdown("### 📋 Batch Network Flow Threat Analysis")
-    st.markdown(
-        f"Inspect and filter all classified flows generated by **{selected_model_name}**."
-    )
-
-    if st.session_state.results_summary is None:
-        st.info("ℹ️ No active batch dataset analyzed yet. Go to **Threat Detection** to upload a CSV or load a sample dataset.")
-        sample_labeled = os.path.join(BASE_DIR, "sample_data", "sample_iot_traffic_all_classes.csv")
-        if os.path.exists(sample_labeled) and st.button("🚀 Analyze Sample Multi-Class Traffic (120 Flows)"):
-            df_sample = pd.read_csv(sample_labeled)
-            st.session_state.uploaded_df = df_sample
-            st.session_state.uploaded_filename = "sample_iot_traffic_all_classes.csv"
-            X_proc, y_true, _ = preprocess_data(df_sample, feature_info, preprocessor)
-            res_summary, down_df = predict_with_model(model_obj, X_proc, df_sample, model_meta)
-            st.session_state.results_summary = res_summary
-            st.session_state.download_df = down_df
-            st.session_state.active_model_name = selected_model_name
-            if y_true is not None:
-                st.session_state.eval_metrics = calculate_evaluation_metrics(
-                    y_true, res_summary["Predicted Attack"], class_names
-                )
-            st.rerun()
-    else:
-        res_df = st.session_state.results_summary
-
-        # Filters
-        f1, f2, f3 = st.columns([2, 2, 2])
-        with f1:
-            all_attacks = sorted(res_df["Display Attack"].unique().tolist())
-            selected_attacks = st.multiselect(
-                "Filter by Attack Vector",
-                options=all_attacks,
-                default=all_attacks,
-            )
-        with f2:
-            all_threats = ["Critical", "High", "Medium"]
-            selected_threats = st.multiselect(
-                "Filter by Severity Tier",
-                options=all_threats,
-                default=[t for t in all_threats if t in res_df["Threat Level"].unique()],
-            )
-        with f3:
-            search_query = st.text_input("Search Record ID / Attack", "")
-
-        # Apply filtering
-        filtered_df = res_df[
-            (res_df["Display Attack"].isin(selected_attacks))
-            & (res_df["Threat Level"].isin(selected_threats))
-        ]
-        if search_query:
-            filtered_df = filtered_df[
-                filtered_df["Record ID"].str.contains(search_query, case=False)
-                | filtered_df["Display Attack"].str.contains(search_query, case=False)
-                | filtered_df["Predicted Attack"].str.contains(search_query, case=False)
+            candidate_features = [
+                f
+                for f in [
+                    "flow_duration",
+                    "fwd_pkts_tot",
+                    "bwd_pkts_tot",
+                    "fwd_header_size_tot",
+                    "flow_pkts_per_sec",
+                    "flow_pkts_payload.avg",
+                    "id.resp_p",
+                ]
+                if f in raw_df.columns
             ]
+            chosen_feat = st.selectbox(
+                "Why Are Flows Flagged? Explore Feature Distribution (Normal vs. Attack)",
+                options=candidate_features or ["flow_duration"],
+                key="v1_feature_explorer",
+            )
+            st.plotly_chart(
+                plot_feature_distribution_comparison(raw_df, res_df, chosen_feat),
+                use_container_width=True,
+                key="v1_feat_box",
+            )
 
-        st.caption(f"Displaying **{len(filtered_df):,}** of **{len(res_df):,}** classified flows")
+        # Filterable Prediction Results Table
+        render_section_heading(
+            "Prediction Results Table",
+            f"Inspect per-flow verdicts, confidence scores, and download predictions ({st.session_state.uploaded_filename}).",
+        )
 
-        # Pagination
-        col_p1, col_p2 = st.columns([2, 2])
-        with col_p1:
-            page_size = st.selectbox("Flows per page", options=[25, 50, 100, 250], index=0)
-        with col_p2:
-            total_pages = max(1, math.ceil(len(filtered_df) / page_size))
-            current_page = st.number_input("Page", min_value=1, max_value=total_pages, value=1, step=1)
+        table_df = res_df.copy()
+        table_df["Status"] = np.where(
+            table_df["Predicted Attack"].isin(BENIGN_TRAFFIC_CLASSES),
+            "🟢 Benign",
+            "🔴 Attack",
+        )
+        is_proba = not table_df["Prediction Score"].astype(str).str.contains("Score").any()
+        table_df["Confidence"] = (
+            (table_df["Raw Score"].clip(0.0, 1.0) * 100.0).round(1)
+            if is_proba
+            else table_df["Raw Score"].round(2)
+        )
 
-        start_idx = (current_page - 1) * page_size
-        end_idx = start_idx + page_size
-        paginated_df = filtered_df.iloc[start_idx:end_idx].copy()
+        flt1, flt2 = st.columns([2.2, 1], gap="medium")
+        with flt1:
+            all_classes = sorted(table_df["Predicted Attack"].unique().tolist())
+            selected_classes = st.multiselect(
+                "Filter by Predicted Class",
+                options=all_classes,
+                default=all_classes,
+            )
+        with flt2:
+            status_filter = st.selectbox(
+                "Filter by Traffic Status",
+                options=["All Traffic", "🔴 Attack Only", "🟢 Benign Only"],
+            )
 
-        # Display Table
-        disp_table = paginated_df[["Record ID", "Display Attack", "Threat Level", "Prediction Score"]].copy()
-        disp_table.rename(columns={"Display Attack": "Predicted Attack Vector"}, inplace=True)
+        filtered = table_df[table_df["Predicted Attack"].isin(selected_classes)]
+        if status_filter == "🔴 Attack Only":
+            filtered = filtered[~filtered["Predicted Attack"].isin(BENIGN_TRAFFIC_CLASSES)]
+        elif status_filter == "🟢 Benign Only":
+            filtered = filtered[filtered["Predicted Attack"].isin(BENIGN_TRAFFIC_CLASSES)]
 
-        st.dataframe(disp_table, use_container_width=True, hide_index=True)
+        disp_cols = ["Record ID", "Status", "Predicted Attack", "Display Attack", "Threat Level", "Confidence", "Prediction Score"]
+        col_cfg: Dict[str, Any] = {
+            "Record ID": st.column_config.TextColumn("Flow ID", width="small"),
+            "Status": st.column_config.TextColumn("Verdict", width="small"),
+            "Predicted Attack": st.column_config.TextColumn("Predicted Class", width="medium"),
+            "Display Attack": st.column_config.TextColumn("Readable Label", width="medium"),
+            "Threat Level": st.column_config.TextColumn("Tier", width="small"),
+            "Prediction Score": st.column_config.TextColumn("Raw Output", width="small"),
+        }
+        if is_proba:
+            col_cfg["Confidence"] = st.column_config.ProgressColumn(
+                "Confidence", format="%.1f%%", min_value=0.0, max_value=100.0
+            )
+        else:
+            col_cfg["Confidence"] = st.column_config.NumberColumn("Decision Margin", format="%+.2f")
 
-        # Download Button
-        st.markdown("<div style='height: 12px;'></div>", unsafe_allow_html=True)
-        st.markdown("#### ⬇️ Export Classified Telemetry")
+        st.dataframe(filtered[disp_cols], width="stretch", hide_index=True, column_config=col_cfg)
+
         if st.session_state.download_df is not None:
-            csv_data = st.session_state.download_df.to_csv(index=False).encode("utf-8")
+            csv_bytes = st.session_state.download_df.to_csv(index=False).encode("utf-8")
             st.download_button(
-                label=f"⬇️ Download Prediction Results (CSV with All Original Features & Scores)",
-                data=csv_data,
-                file_name=f"cyberguard_{selected_model_name.lower().replace(' ', '_')}_{st.session_state.uploaded_filename or 'batch'}.csv",
+                label="Download Predictions CSV",
+                data=csv_bytes,
+                file_name=f"predictions_{st.session_state.active_model_name.lower().replace(' ', '_')}.csv",
                 mime="text/csv",
             )
-            st.caption(
-                "Exported CSV preserves all 82 original attributes alongside Predicted_Attack, Display_Attack, Threat_Level, Prediction_Score, and Model_Used."
-            )
 
 
 # =============================================================================
-# PAGE 5: FEATURE INSIGHTS
+# VIEW 2: WHY THIS MODEL IS BEST (STATISTICAL & VISUAL PROOF)
 # =============================================================================
-elif nav_page == "Feature Insights":
-    st.markdown("### 🔬 Feature Insights & Model Interpretability")
-    st.markdown(
-        "Analysis of network flow attributes driving classification decisions within the trained Decision Tree model."
+elif active_view == VIEW_OPTIONS[1]:
+    sizes_map = {k: v[0] for k, v in get_model_disk_sizes().items()}
+    render_model_verdict_card(sizes_map)
+
+    bench_df, consensus_df = build_all_models_benchmark_and_consensus(st.session_state.uploaded_df)
+
+    render_section_heading(
+        "All-5-Models Benchmark Comparison",
+        "Validation accuracy & Macro F1 alongside live batch Precision, Recall, disk footprint, and latency.",
     )
-
-    # Load Decision Tree specifically for feature importance
-    dt_model_obj, _ = load_classifier_model("Decision Tree")
-
-    st.plotly_chart(
-        plot_feature_importance_top20(dt_model_obj, feature_info),
-        use_container_width=True,
-    )
-
-    # Explanation Banner
-    st.markdown(
-        """
-        <div style="background: rgba(245, 158, 11, 0.1); border-left: 4px solid #F59E0B; padding: 12px 18px; border-radius: 6px; font-size: 0.85rem; color: #FCD34D; margin: 16px 0;">
-            ⚠️ <b>Interpretability Note:</b> Feature importance is based on the Decision Tree's impurity-based (Gini) importance and indicates which features contributed most to its learned splits. It should not be interpreted as causal importance.
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-    # Top Features Commentary
-    st.markdown("#### 🔍 Key Network Flow Identifiers")
-    top_fi_desc = [
-        ("id.resp_p", "Destination Port", "Differentiates well-known target services (e.g. port 22 SSH brute-force, port 1883 MQTT, port 80 HTTP Slowloris)."),
-        ("fwd_last_window_size", "TCP Window Negotiation", "Reveals TCP stack parameters indicative of scanning tools (Nmap custom frames) vs legitimate IoT clients."),
-        ("fwd_URG_flag_count", "URG Flag Presence", "Characteristic of stealth reconnaissance probes (such as Nmap Xmas scans) that light up rarely used TCP flags."),
-        ("service_mqtt / service_http", "Application Layer Protocol", "Identifies protocol-specific attacks directed at MQTT brokers or cloud IoT telemetry endpoints."),
-        ("bwd_pkts_per_sec", "Backward Packet Velocity", "Measures server reply rates; floods produce near-zero replies, while scans trigger RST/ACK pulses."),
-        ("flow_iat.min", "Inter-Arrival Timing Minimum", "High-frequency packet floods exhibit microsecond packet intervals compared to legitimate periodic IoT telemetry."),
+    table_cols = [
+        "Model",
+        "Val Accuracy (%)",
+        "Macro F1 (%)",
+        "Precision (%)",
+        "Recall (%)",
+        "File Size",
+        "Batch Latency (ms)",
     ]
+    st.dataframe(bench_df[table_cols], width="stretch", hide_index=True)
 
-    cols_fi = st.columns(2)
-    for i, (f_name, f_title, f_expl) in enumerate(top_fi_desc):
-        col_target = cols_fi[i % 2]
-        with col_target:
-            st.markdown(
-                f"""
-                <div class="soc-card" style="padding: 14px 18px;">
-                    <div style="font-family: 'JetBrains Mono', monospace; font-size: 0.85rem; color: #38BDF8; font-weight: 700;">
-                        {f_name} &bull; <span style="color: #F8FAFC;">{f_title}</span>
-                    </div>
-                    <div style="font-size: 0.8rem; color: #94A3B8; margin-top: 6px; line-height: 1.5;">
-                        {f_expl}
-                    </div>
-                </div>
-                """,
-                unsafe_allow_html=True,
+    c_ch1, c_ch2 = st.columns(2, gap="large")
+    with c_ch1:
+        st.plotly_chart(plot_accuracy_vs_macro_f1(), use_container_width=True, key="v2_acc_f1")
+    with c_ch2:
+        st.plotly_chart(plot_accuracy_vs_footprint(bench_df), use_container_width=True, key="v2_footprint")
+
+    dt_obj, _ = load_classifier_model("Decision Tree")
+    c_ch3a, c_ch3b = st.columns(2, gap="large")
+    with c_ch3a:
+        st.plotly_chart(plot_top10_feature_importance(dt_obj, feature_info), use_container_width=True, key="v2_top10")
+    with c_ch3b:
+        st.plotly_chart(plot_model_consensus_bar(consensus_df), use_container_width=True, key="v2_consensus")
+
+
+# =============================================================================
+# VIEW 3: SINGLE FLOW SIMULATOR (ALL 5 MODELS SIDE-BY-SIDE)
+# =============================================================================
+elif active_view == VIEW_OPTIONS[2]:
+    render_section_heading(
+        "Single Flow Simulator",
+        "Load a real Benign IoT or DDoS flow preset, tweak network parameters, and watch all 5 models classify simultaneously.",
+    )
+
+    all_classes_path = os.path.join(BASE_DIR, "sample_data", "sample_iot_traffic_all_classes.csv")
+    single_flow_path = os.path.join(BASE_DIR, "sample_data", "sample_single_flow.csv")
+
+    if st.session_state.sim_flow is None and os.path.exists(single_flow_path):
+        st.session_state.sim_flow = pd.read_csv(single_flow_path).iloc[0].to_dict()
+
+    p1, p2, p3 = st.columns([1.2, 1.2, 2.6], gap="medium")
+    with p1:
+        if st.button("Load Benign IoT Preset", type="secondary", width="stretch"):
+            df_all = pd.read_csv(all_classes_path)
+            st.session_state.sim_flow = df_all[df_all["Attack_type"] == "MQTT_Publish"].iloc[0].to_dict()
+            st.session_state.sim_preset_name = "Benign IoT (MQTT_Publish)"
+            st.rerun()
+    with p2:
+        if st.button("Load DDoS Attack Preset", type="secondary", width="stretch"):
+            df_all = pd.read_csv(all_classes_path)
+            st.session_state.sim_flow = df_all[df_all["Attack_type"] == "DDOS_Slowloris"].iloc[0].to_dict()
+            st.session_state.sim_preset_name = "DDoS Attack (DDOS_Slowloris)"
+            st.rerun()
+    with p3:
+        st.markdown(
+            f"<div style='padding-top:8px;'><span class='pill-blue'>Active Preset: {st.session_state.sim_preset_name}</span></div>",
+            unsafe_allow_html=True,
+        )
+
+    base_flow = st.session_state.sim_flow or {}
+    col_inputs, col_preds = st.columns([1.05, 1.15], gap="large")
+
+    with col_inputs:
+        st.markdown('<div class="light-card">', unsafe_allow_html=True)
+        st.markdown("**Key Network Flow Parameters**")
+        c_a, c_b = st.columns(2)
+        proto_def = str(base_flow.get("proto", "tcp")).lower()
+        serv_def = str(base_flow.get("service", "-")).lower()
+        with c_a:
+            sim_proto = st.selectbox(
+                "Protocol (proto)",
+                options=PROTO_OPTIONS,
+                index=PROTO_OPTIONS.index(proto_def) if proto_def in PROTO_OPTIONS else 0,
             )
+            sim_orig_p = st.number_input("Source Port (id.orig_p)", value=float(base_flow.get("id.orig_p", 38667.0)))
+            sim_dur = st.number_input("Flow Duration (sec)", value=float(base_flow.get("flow_duration", 0.05)), format="%.6f")
+            sim_fwd = st.number_input("Forward Packets (fwd_pkts_tot)", value=float(base_flow.get("fwd_pkts_tot", 5.0)))
+            sim_hdr = st.number_input("Fwd Header Size Tot", value=float(base_flow.get("fwd_header_size_tot", 160.0)))
+        with c_b:
+            sim_service = st.selectbox(
+                "Service (service)",
+                options=SERVICE_OPTIONS,
+                index=SERVICE_OPTIONS.index(serv_def) if serv_def in SERVICE_OPTIONS else 0,
+            )
+            sim_resp_p = st.number_input("Dest Port (id.resp_p)", value=float(base_flow.get("id.resp_p", 1883.0)))
+            sim_bwd = st.number_input("Backward Packets (bwd_pkts_tot)", value=float(base_flow.get("bwd_pkts_tot", 0.0)))
+            sim_syn = st.number_input("SYN Flag Count", value=float(base_flow.get("flow_SYN_flag_count", 1.0)))
+            sim_pps = st.number_input("Flow Packets / sec", value=float(base_flow.get("flow_pkts_per_sec", 100.0)))
+        st.markdown("</div>", unsafe_allow_html=True)
 
-
-# =============================================================================
-# PAGE 6: ABOUT
-# =============================================================================
-elif nav_page == "About":
-    st.markdown("### ℹ️ About CyberGuard AI Platform")
-    st.markdown(
-        "**AI-Powered IoT Intrusion Detection and Cyber Threat Analytics Dashboard**"
+    payload = {f: base_flow.get(f, 0.0) for f in feature_info.get("original_features", [])}
+    payload.update(
+        {
+            "proto": sim_proto,
+            "service": sim_service,
+            "id.orig_p": sim_orig_p,
+            "id.resp_p": sim_resp_p,
+            "flow_duration": sim_dur,
+            "fwd_pkts_tot": sim_fwd,
+            "bwd_pkts_tot": sim_bwd,
+            "fwd_header_size_tot": sim_hdr,
+            "flow_SYN_flag_count": sim_syn,
+            "flow_pkts_per_sec": sim_pps,
+        }
     )
 
-    st.markdown(
-        """
-        <div class="soc-card">
-            <h4 style="color: #38BDF8; margin-top: 0;">1. System Mission</h4>
-            <p style="color: #CBD5E1; font-size: 0.88rem; line-height: 1.6;">
-                CyberGuard AI provides real-time, explainable intrusion detection for resource-constrained IoT infrastructures. By combining automated schema validation, pre-trained scikit-learn models, and SOC-style severity mapping, the platform equips security teams to identify, prioritize, and neutralize cyber attacks before lateral subnet compromise occurs.
-            </p>
-        </div>
+    with col_preds:
+        st.markdown("**Live Side-by-Side Predictions Across All 5 Models**")
+        sim_rows = []
+        for _, m_name in MODEL_DROPDOWN_OPTIONS:
+            m_obj, m_meta = load_classifier_model(m_name)
+            res = predict_single_flow(payload, feature_info, preprocessor, m_obj, m_meta)
+            is_benign = res["prediction"] in BENIGN_TRAFFIC_CLASSES
+            sim_rows.append(
+                {
+                    "Model": f"{m_name} {'★' if m_name == 'Decision Tree' else ''}".strip(),
+                    "Status": "🟢 Benign" if is_benign else "🔴 Attack",
+                    "Predicted Class": res["prediction"],
+                    "Readable Label": res["display_name"],
+                    "Confidence / Score": res["score_display"],
+                }
+            )
+        st.dataframe(pd.DataFrame(sim_rows), width="stretch", hide_index=True)
 
-        <div class="soc-card">
-            <h4 style="color: #38BDF8; margin-top: 0;">2. Dataset: RT-IoT2022</h4>
-            <p style="color: #CBD5E1; font-size: 0.88rem; line-height: 1.6;">
-                The platform is evaluated on the <b>RT-IoT2022 dataset</b>, captured from an active IoT testbed incorporating commercial smart home devices (Wipro smart lighting, ThingSpeak cloud sensors, MQTT message brokers) targeted by 12 adversarial attack families spanning DoS, DDoS, brute force, and stealth port scanning.
-            </p>
-        </div>
-
-        <div class="soc-card">
-            <h4 style="color: #38BDF8; margin-top: 0;">3. Machine Learning Architecture</h4>
-            <ul style="color: #CBD5E1; font-size: 0.88rem; line-height: 1.6;">
-                <li><b>Input Feature Schema:</b> Exactly 82 features (80 numerical + 2 categorical: <code>proto</code>, <code>service</code>).</li>
-                <li><b>Preprocessor:</b> Scikit-learn <code>ColumnTransformer</code> applying <code>StandardScaler</code> to numerical features and <code>OneHotEncoder(handle_unknown='ignore')</code> to categorical features, generating a fixed 92-dimensional vector.</li>
-                <li><b>Models Loaded:</b> Decision Tree (CART), K-Nearest Neighbors, Logistic Regression, Linear Support Vector Classifier (SVM), and Gaussian Naive Bayes.</li>
-                <li><b>Target Taxonomy:</b> 12 attack classes categorized into Critical, High, and Medium severity tiers.</li>
-            </ul>
-        </div>
-
-        <div class="soc-card">
-            <h4 style="color: #38BDF8; margin-top: 0;">4. Strict Data Integrity Principles</h4>
-            <ul style="color: #CBD5E1; font-size: 0.88rem; line-height: 1.6;">
-                <li><b>Zero Model Retraining:</b> All models are pre-trained and loaded strictly via <code>joblib.load()</code> with caching.</li>
-                <li><b>No Runtime Preprocessor Fitting:</b> Data passes exclusively through <code>preprocessor.transform()</code>.</li>
-                <li><b>Target Isolation:</b> <code>Attack_type</code> is never passed as an input feature during inference.</li>
-                <li><b>Score Transparency:</b> Distinguishes between calibrated class probabilities and linear decision margins.</li>
-            </ul>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
+        agreed = len({r["Predicted Class"] for r in sim_rows})
+        if agreed == 1:
+            st.success(f"Unanimous 5/5 Consensus: All 5 models classify this flow as `{sim_rows[0]['Predicted Class']}`.")
+        else:
+            st.info(f"Model Divergence: The 5 classifiers produced {agreed} distinct labels for these parameters.")
