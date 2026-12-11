@@ -1,26 +1,30 @@
 """
-Model Loader Utility for CyberGuard AI IoT Intrusion Detection Dashboard.
+Model Loader Utility for RT-IoT2022 Intrusion Detection & ML Studio.
 Loads pre-trained dashboard models: Decision Tree, KNN, Logistic Regression, SVM, and Naive Bayes,
 along with ColumnTransformer preprocessor and feature schema artifacts.
 Also provides a separate loader for the production deployment Decision Tree (80 numerical features).
-Uses st.cache_resource to prevent redundant disk I/O and prevent re-training.
+Uses cross-platform pathlib paths and st.cache_resource to prevent redundant disk I/O.
 """
 
 import os
-import sys
 import warnings
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
 import joblib
-import pandas as pd
 import streamlit as st
-from typing import Dict, Tuple, Any, List
 
 # Suppress sklearn unpickling warnings and joblib loky cpu warnings
 warnings.filterwarnings("ignore")
-os.environ["LOKY_MAX_CPU_COUNT"] = "4"
+os.environ.setdefault("LOKY_MAX_CPU_COUNT", "4")
 
-# Primary artifact directories
-DEFAULT_MODELS_DIR = r"d:\ml_lab\ml_project\notebooks\dashboard_models"
-DEFAULT_PRODUCTION_DIR = r"d:\ml_lab\ml_project\notebooks\deployment_model"
+# Cross-platform project & artifact paths (works on Windows and Linux / Streamlit Cloud)
+APP_UTILS_DIR = Path(__file__).resolve().parent
+APP_DIR = APP_UTILS_DIR.parent
+REPO_ROOT = APP_DIR.parent
+
+DEFAULT_MODELS_DIR = str(REPO_ROOT / "notebooks" / "dashboard_models")
+DEFAULT_PRODUCTION_DIR = str(REPO_ROOT / "notebooks" / "deployment_model")
 
 # Available Benchmark Models Registry
 MODEL_REGISTRY = {
@@ -77,66 +81,73 @@ MODEL_REGISTRY = {
 }
 
 
-def resolve_dashboard_models_dir(custom_path: str = None) -> str:
+def _resolve_artifact_dir(
+    custom_path: Optional[str],
+    env_var: str,
+    relative_candidates: List[Path],
+    required_files: List[str],
+    default_path: Path,
+) -> str:
+    """Resolve an artifact directory across Windows and Linux deployments."""
+    candidates: List[Path] = []
+    if custom_path:
+        candidates.append(Path(custom_path))
+    env_val = os.environ.get(env_var)
+    if env_val:
+        candidates.append(Path(env_val))
+    candidates.extend(relative_candidates)
+
+    for candidate in candidates:
+        if candidate.exists() and all((candidate / fname).exists() for fname in required_files):
+            return str(candidate.resolve())
+
+    return str(default_path)
+
+
+def resolve_dashboard_models_dir(custom_path: Optional[str] = None) -> str:
     """Resolve directory containing dashboard benchmark models."""
-    candidates = []
-    if custom_path:
-        candidates.append(custom_path)
-    if os.environ.get("DASHBOARD_MODELS_DIR"):
-        candidates.append(os.environ.get("DASHBOARD_MODELS_DIR"))
-    candidates.append(DEFAULT_MODELS_DIR)
-
-    current_dir = os.path.dirname(os.path.abspath(__file__))
-    candidates.append(os.path.join(current_dir, "..", "dashboard_models"))
-    candidates.append(os.path.join(current_dir, "..", "..", "notebooks", "dashboard_models"))
-    candidates.append(os.path.join(os.getcwd(), "dashboard_models"))
-    candidates.append(os.path.join(os.getcwd(), "notebooks", "dashboard_models"))
-
-    for p in candidates:
-        if p and os.path.exists(p):
-            req = ["preprocessor.pkl", "feature_info.pkl", "class_names.pkl", "decision_tree.pkl"]
-            if all(os.path.exists(os.path.join(p, f)) for f in req):
-                return os.path.abspath(p)
-
-    return os.path.abspath(DEFAULT_MODELS_DIR)
+    return _resolve_artifact_dir(
+        custom_path=custom_path,
+        env_var="DASHBOARD_MODELS_DIR",
+        relative_candidates=[
+            REPO_ROOT / "notebooks" / "dashboard_models",
+            APP_DIR / "dashboard_models",
+            Path.cwd() / "notebooks" / "dashboard_models",
+            Path.cwd() / "dashboard_models",
+        ],
+        required_files=["preprocessor.pkl", "feature_info.pkl", "class_names.pkl", "decision_tree.pkl"],
+        default_path=REPO_ROOT / "notebooks" / "dashboard_models",
+    )
 
 
-def resolve_production_models_dir(custom_path: str = None) -> str:
+def resolve_production_models_dir(custom_path: Optional[str] = None) -> str:
     """Resolve directory containing production deployment model artifacts."""
-    candidates = []
-    if custom_path:
-        candidates.append(custom_path)
-    if os.environ.get("PRODUCTION_MODELS_DIR"):
-        candidates.append(os.environ.get("PRODUCTION_MODELS_DIR"))
-    candidates.append(DEFAULT_PRODUCTION_DIR)
-
-    current_dir = os.path.dirname(os.path.abspath(__file__))
-    candidates.append(os.path.join(current_dir, "..", "deployment_model"))
-    candidates.append(os.path.join(current_dir, "..", "..", "notebooks", "deployment_model"))
-    candidates.append(os.path.join(os.getcwd(), "deployment_model"))
-    candidates.append(os.path.join(os.getcwd(), "notebooks", "deployment_model"))
-
-    for p in candidates:
-        if p and os.path.exists(p):
-            req = ["decision_tree_model.pkl", "scaler.pkl", "feature_names.pkl"]
-            if all(os.path.exists(os.path.join(p, f)) for f in req):
-                return os.path.abspath(p)
-
-    return os.path.abspath(DEFAULT_PRODUCTION_DIR)
+    return _resolve_artifact_dir(
+        custom_path=custom_path,
+        env_var="PRODUCTION_MODELS_DIR",
+        relative_candidates=[
+            REPO_ROOT / "notebooks" / "deployment_model",
+            APP_DIR / "deployment_model",
+            Path.cwd() / "notebooks" / "deployment_model",
+            Path.cwd() / "deployment_model",
+        ],
+        required_files=["decision_tree_model.pkl", "scaler.pkl", "feature_names.pkl"],
+        default_path=REPO_ROOT / "notebooks" / "deployment_model",
+    )
 
 
 @st.cache_resource(show_spinner=False)
-def load_feature_metadata(model_dir: str = None) -> Tuple[Dict[str, Any], List[str], Dict[str, Any]]:
+def load_feature_metadata(model_dir: Optional[str] = None) -> Tuple[Dict[str, Any], List[str], Dict[str, Any]]:
     """Load feature_info and class_names metadata for the benchmark suite."""
-    resolved_dir = resolve_dashboard_models_dir(model_dir)
-    fi_path = os.path.join(resolved_dir, "feature_info.pkl")
-    cn_path = os.path.join(resolved_dir, "class_names.pkl")
+    resolved_dir = Path(resolve_dashboard_models_dir(model_dir))
+    fi_path = resolved_dir / "feature_info.pkl"
+    cn_path = resolved_dir / "class_names.pkl"
 
-    if not os.path.exists(fi_path) or not os.path.exists(cn_path):
+    if not fi_path.exists() or not cn_path.exists():
         return {}, [], {
             "success": False,
             "error": f"Metadata files missing in {resolved_dir}.",
-            "dir": resolved_dir,
+            "dir": str(resolved_dir),
         }
 
     try:
@@ -149,7 +160,7 @@ def load_feature_metadata(model_dir: str = None) -> Tuple[Dict[str, Any], List[s
 
         status = {
             "success": True,
-            "dir": resolved_dir,
+            "dir": str(resolved_dir),
             "n_numeric": len(feature_info.get("numeric_features", [])),
             "n_categorical": len(feature_info.get("categorical_features", [])),
             "n_original": len(feature_info.get("original_features", [])),
@@ -158,37 +169,37 @@ def load_feature_metadata(model_dir: str = None) -> Tuple[Dict[str, Any], List[s
             "error": None,
         }
         return feature_info, class_names, status
-    except Exception as e:
-        return {}, [], {"success": False, "error": str(e), "dir": resolved_dir}
+    except Exception as exc:
+        return {}, [], {"success": False, "error": f"{type(exc).__name__}: {exc}", "dir": str(resolved_dir)}
 
 
 @st.cache_resource(show_spinner=False)
-def load_preprocessor_artifact(model_dir: str = None) -> Tuple[Any, Dict[str, Any]]:
+def load_preprocessor_artifact(model_dir: Optional[str] = None) -> Tuple[Any, Dict[str, Any]]:
     """Load saved ColumnTransformer preprocessor.pkl for benchmark suite."""
-    resolved_dir = resolve_dashboard_models_dir(model_dir)
-    prep_path = os.path.join(resolved_dir, "preprocessor.pkl")
+    resolved_dir = Path(resolve_dashboard_models_dir(model_dir))
+    prep_path = resolved_dir / "preprocessor.pkl"
 
-    if not os.path.exists(prep_path):
+    if not prep_path.exists():
         return None, {"success": False, "error": f"preprocessor.pkl not found in {resolved_dir}"}
 
     try:
         preprocessor = joblib.load(prep_path)
         return preprocessor, {"success": True, "error": None}
-    except Exception as e:
-        return None, {"success": False, "error": str(e)}
+    except Exception as exc:
+        return None, {"success": False, "error": f"{type(exc).__name__}: {exc}"}
 
 
 @st.cache_resource(show_spinner=False)
-def load_classifier_model(model_name: str, model_dir: str = None) -> Tuple[Any, Dict[str, Any]]:
+def load_classifier_model(model_name: str, model_dir: Optional[str] = None) -> Tuple[Any, Dict[str, Any]]:
     """Load a specific machine learning benchmark model by name from the registry."""
     if model_name not in MODEL_REGISTRY:
         return None, {"success": False, "error": f"Unknown model name '{model_name}'"}
 
-    resolved_dir = resolve_dashboard_models_dir(model_dir)
+    resolved_dir = Path(resolve_dashboard_models_dir(model_dir))
     fname = MODEL_REGISTRY[model_name]["filename"]
-    model_path = os.path.join(resolved_dir, fname)
+    model_path = resolved_dir / fname
 
-    if not os.path.exists(model_path):
+    if not model_path.exists():
         return None, {"success": False, "error": f"Model artifact '{fname}' not found in {resolved_dir}"}
 
     try:
@@ -197,27 +208,35 @@ def load_classifier_model(model_name: str, model_dir: str = None) -> Tuple[Any, 
         meta["success"] = True
         meta["model_type"] = type(model).__name__
         return model, meta
-    except Exception as e:
-        return None, {"success": False, "error": str(e)}
+    except Exception as exc:
+        return None, {"success": False, "error": f"{type(exc).__name__}: {exc}"}
 
 
 @st.cache_resource(show_spinner=False)
-def load_production_pipeline(model_dir: str = None) -> Tuple[Any, Any, List[str], Dict[str, Any]]:
+def load_production_pipeline(model_dir: Optional[str] = None) -> Tuple[Any, Any, List[str], Dict[str, Any]]:
     """
     Load the dedicated production deployment model (decision_tree_model.pkl, scaler.pkl, feature_names.pkl).
     This model uses strictly the 80 numerical features without categorical proto/service.
     """
-    resolved_dir = resolve_production_models_dir(model_dir)
-    m_path = os.path.join(resolved_dir, "decision_tree_model.pkl")
-    s_path = os.path.join(resolved_dir, "scaler.pkl")
-    f_path = os.path.join(resolved_dir, "feature_names.pkl")
+    resolved_dir = Path(resolve_production_models_dir(model_dir))
+    m_path = resolved_dir / "decision_tree_model.pkl"
+    s_path = resolved_dir / "scaler.pkl"
+    f_path = resolved_dir / "feature_names.pkl"
 
-    missing = [f for p, f in [(m_path, "decision_tree_model.pkl"), (s_path, "scaler.pkl"), (f_path, "feature_names.pkl")] if not os.path.exists(p)]
+    missing = [
+        fname
+        for path_obj, fname in [
+            (m_path, "decision_tree_model.pkl"),
+            (s_path, "scaler.pkl"),
+            (f_path, "feature_names.pkl"),
+        ]
+        if not path_obj.exists()
+    ]
     if missing:
         return None, None, [], {
             "success": False,
             "error": f"Production artifacts missing in {resolved_dir}: {', '.join(missing)}",
-            "dir": resolved_dir,
+            "dir": str(resolved_dir),
         }
 
     try:
@@ -227,7 +246,7 @@ def load_production_pipeline(model_dir: str = None) -> Tuple[Any, Any, List[str]
 
         status = {
             "success": True,
-            "dir": resolved_dir,
+            "dir": str(resolved_dir),
             "n_features": len(prod_features),
             "n_classes": len(prod_model.classes_) if hasattr(prod_model, "classes_") else 12,
             "classes": list(prod_model.classes_) if hasattr(prod_model, "classes_") else [],
@@ -237,5 +256,5 @@ def load_production_pipeline(model_dir: str = None) -> Tuple[Any, Any, List[str]
             "error": None,
         }
         return prod_model, prod_scaler, prod_features, status
-    except Exception as e:
-        return None, None, [], {"success": False, "error": str(e), "dir": resolved_dir}
+    except Exception as exc:
+        return None, None, [], {"success": False, "error": f"{type(exc).__name__}: {exc}", "dir": str(resolved_dir)}
