@@ -843,3 +843,43 @@ def render_model_verdict_card(size_map: Dict[str, str]) -> None:
         """,
         unsafe_allow_html=True,
     )
+
+
+def render_supervised_vs_unsupervised_card() -> None:
+    """Render concise comparison of Supervised Classification vs. PCA vs. Unsupervised K-Means."""
+    st.markdown(
+        """
+        <div class="light-card" style="margin-top: 10px; margin-bottom: 18px;">
+            <div style="font-size:0.98rem; font-weight:700; color:#0F172A; margin-bottom:10px;">
+                🧭 Supervised vs. Dimensionality Reduction (PCA) vs. Unsupervised Clustering (K-Means)
+            </div>
+            <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(240px, 1fr)); gap:14px;">
+                <div style="background:#ECFDF5; border:1px solid #A7F3D0; border-radius:10px; padding:12px 14px;">
+                    <div style="font-size:0.8rem; font-weight:700; color:#059669; margin-bottom:4px;">
+                        1. Supervised Classification (Decision Tree • 99.75%)
+                    </div>
+                    <div style="font-size:0.81rem; color:#334155; line-height:1.5;">
+                        Learns explicit split rules from labeled RT-IoT2022 attack patterns (<code>Attack_type</code>) to assign exact threat classes with high precision.
+                    </div>
+                </div>
+                <div style="background:#EFF6FF; border:1px solid #BFDBFE; border-radius:10px; padding:12px 14px;">
+                    <div style="font-size:0.8rem; font-weight:700; color:#1D4ED8; margin-bottom:4px;">
+                        2. Principal Component Analysis (PCA)
+                    </div>
+                    <div style="font-size:0.81rem; color:#334155; line-height:1.5;">
+                        Compresses 80+ correlated network flow features into orthogonal principal components (<code>PC1–PC3</code>) to inspect variance retention and visualize class separation.
+                    </div>
+                </div>
+                <div style="background:#FFFBEB; border:1px solid #FDE68A; border-radius:10px; padding:12px 14px;">
+                    <div style="font-size:0.8rem; font-weight:700; color:#D97706; margin-bottom:4px;">
+                        3. Unsupervised K-Means Clustering
+                    </div>
+                    <div style="font-size:0.81rem; color:#334155; line-height:1.5;">
+                        Discovers natural traffic groupings purely from geometric feature similarity without labels—valuable for spotting novel or zero-day anomaly clusters.
+                    </div>
+                </div>
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )

@@ -71,12 +71,28 @@ from utils.preprocessing import (
 from utils.ui_components import (
     BENIGN_TRAFFIC_CLASSES,
     inject_custom_css,
+    render_kpi_card,
     render_missing_feature_banner,
     render_model_verdict_card,
     render_section_heading,
+    render_supervised_vs_unsupervised_card,
     render_top_header_left,
     render_understand_traffic_card,
     render_view1_kpis,
+)
+from utils.unsupervised import (
+    build_cluster_profile_table,
+    compute_kmeans_elbow_and_silhouette,
+    compute_pca_analysis,
+    extract_clean_numeric_matrix,
+    fit_kmeans_clustering,
+    plot_cluster_vs_class_stacked,
+    plot_kmeans_elbow_and_silhouette,
+    plot_pca_loadings_bar,
+    plot_pca_scatter_2d,
+    plot_pca_scatter_3d,
+    plot_pca_scree_cumulative,
+    project_rows_with_reference_pca,
 )
 
 # -----------------------------------------------------------------------------
@@ -111,7 +127,9 @@ DATASET_OPTIONS: List[Tuple[str, str, str]] = [
 DATASET_LABEL_TO_INFO = {lbl: (fname, mode) for lbl, fname, mode in DATASET_OPTIONS}
 
 VIEW_OPTIONS = [
-    "📊 Live Traffic Analysis & Data Insights",
+    "📊 Live Traffic Analysis",
+    "🧭 PCA Projection & Variance",
+    "🧩 K-Means Clustering",
     "🏆 Why This Model Is Best",
     "🎛️ Single Flow Simulator",
 ]
@@ -352,7 +370,7 @@ with top_left:
 with top_right:
     st.markdown("<div style='height: 6px;'></div>", unsafe_allow_html=True)
     if st.button("🏆 Why This Model Is Best", type="primary", width="stretch", key="btn_why_best_top"):
-        st.session_state.pending_view = VIEW_OPTIONS[1]
+        st.session_state.pending_view = VIEW_OPTIONS[3]
         st.rerun()
 
 if not all_artifacts_ready:
@@ -421,6 +439,53 @@ active_view = st.radio(
     label_visibility="collapsed",
 )
 st.markdown("<div style='height: 6px;'></div>", unsafe_allow_html=True)
+
+
+# =============================================================================
+# HELPER: SHARED UNSUPERVISED CONTEXT (PCA & K-MEANS)
+# =============================================================================
+def get_unsupervised_context(raw_df: pd.DataFrame, res_df: pd.DataFrame) -> Dict[str, Any]:
+    """Prepare scaled numeric features, PCA results, and reference fallback for tiny (<4 row) CSVs."""
+    X_num_active, missing_num = extract_clean_numeric_matrix(raw_df, feature_info)
+    if len(raw_df) >= 4:
+        pca_res = compute_pca_analysis(X_num_active, max_components=12)
+        return {
+            "pca_res": pca_res,
+            "proj_df": pca_res["projections"],
+            "raw_df": raw_df,
+            "res_df": res_df,
+            "is_fallback": False,
+            "query_mask": None,
+            "missing_num": missing_num,
+        }
+
+    # Tiny CSV (<4 rows, e.g. sample_single_flow.csv / sample_missing_features.csv):
+    # Compute PCA/K-Means on the 120-flow reference baseline and overlay active flow(s).
+    ref_path = os.path.join(BASE_DIR, "sample_data", "sample_iot_traffic_all_classes.csv")
+    ref_df = pd.read_csv(ref_path)
+    X_num_ref, _ = extract_clean_numeric_matrix(ref_df, feature_info)
+    pca_ref = compute_pca_analysis(X_num_ref, max_components=12)
+    ref_proj = pca_ref["projections"]
+    query_proj = project_rows_with_reference_pca(X_num_active, pca_ref)
+
+    X_proc_ref, _, _ = preprocess_data(ref_df, feature_info, preprocessor)
+    m_obj, m_meta = load_classifier_model(selected_model_name)
+    ref_res, _ = predict_with_model(m_obj, X_proc_ref, ref_df, m_meta)
+
+    combined_proj = pd.concat([ref_proj, query_proj], ignore_index=True)
+    combined_raw = pd.concat([ref_df, raw_df], ignore_index=True)
+    combined_res = pd.concat([ref_res, res_df], ignore_index=True)
+    query_mask = np.array([False] * len(ref_df) + [True] * len(raw_df))
+
+    return {
+        "pca_res": pca_ref,
+        "proj_df": combined_proj,
+        "raw_df": combined_raw,
+        "res_df": combined_res,
+        "is_fallback": True,
+        "query_mask": query_mask,
+        "missing_num": missing_num,
+    }
 
 
 # =============================================================================
@@ -660,11 +725,170 @@ if active_view == VIEW_OPTIONS[0]:
 
 
 # =============================================================================
-# VIEW 2: WHY THIS MODEL IS BEST (STATISTICAL & VISUAL PROOF)
+# VIEW 2: PCA PROJECTION & VARIANCE
 # =============================================================================
 elif active_view == VIEW_OPTIONS[1]:
+    res_df = st.session_state.results_summary
+    raw_df = st.session_state.uploaded_df
+    render_section_heading(
+        "PCA Projection & Variance Analysis",
+        "StandardScaler + Principal Component Analysis across the 80 numeric RT-IoT2022 flow features.",
+    )
+
+    if res_df is not None and raw_df is not None:
+        ctx = get_unsupervised_context(raw_df, res_df)
+        pca_res = ctx["pca_res"]
+        proj_df = ctx["proj_df"]
+        disp_raw = ctx["raw_df"]
+        disp_res = ctx["res_df"]
+
+        if ctx["is_fallback"]:
+            st.markdown(
+                f'<div class="light-amber-banner">ℹ️ <b>Small-Batch Mode ({len(raw_df)} flow):</b> '
+                f'PCA requires multiple flows to estimate covariance. Displaying the 120-flow reference manifold '
+                f'with your active flow (<code>{st.session_state.uploaded_filename}</code>) overlaid as a marker.</div>',
+                unsafe_allow_html=True,
+            )
+
+        top3_var = pca_res["pc1_var"] + pca_res["pc2_var"] + pca_res["pc3_var"]
+        k1, k2, k3, k4 = st.columns(4, gap="medium")
+        with k1:
+            render_kpi_card("PC1–PC3 Variance", f"{top3_var:.1f}%", '<span class="pill-blue">3D subspace coverage</span>')
+        with k2:
+            render_kpi_card("90% Variance Cutoff", f"{pca_res['n_components_90']} PCs", '<span class="pill-benign">Out of 80 features</span>')
+        with k3:
+            render_kpi_card("95% Variance Cutoff", f"{pca_res['n_components_95']} PCs", '<span class="pill-amber">High-fidelity compression</span>')
+        with k4:
+            render_kpi_card("Flows Projected", f"{len(proj_df):,}", f'<span class="pill-blue">{pca_res["n_features"]} numeric dims</span>')
+
+        st.plotly_chart(plot_pca_scree_cumulative(pca_res), use_container_width=True, key="pca_scree")
+
+        # Interactive Scatter Controls
+        c_ctrl1, c_ctrl2 = st.columns([1.2, 1], gap="medium")
+        color_choices = ["Predicted Class", "K-Means Cluster ID"]
+        if "Attack_type" in disp_raw.columns and not disp_raw["Attack_type"].isna().all():
+            color_choices.insert(1, "True Label (Attack_type)")
+
+        with c_ctrl1:
+            color_by = st.selectbox("Color PCA Projection By", options=color_choices, key="pca_color_by")
+        with c_ctrl2:
+            dim_mode = st.radio(
+                "Projection Dimension",
+                options=["2D (PC1 vs PC2)", "3D (PC1, PC2, PC3)"],
+                horizontal=True,
+                key="pca_dim_mode",
+            )
+
+        if color_by == "Predicted Class":
+            color_series = disp_res["Predicted Attack"]
+        elif color_by == "True Label (Attack_type)":
+            color_series = disp_raw["Attack_type"].fillna("Unknown")
+        else:
+            km_k = int(st.session_state.get("kmeans_k_slider", 4))
+            km_fit = fit_kmeans_clustering(pca_res["X_scaled"], km_k)
+            lbls = km_fit["labels"]
+            if len(lbls) < len(proj_df):
+                lbls = np.append(lbls, [lbls[-1]] * (len(proj_df) - len(lbls)))
+            color_series = pd.Series([f"Cluster {int(c)}" for c in lbls], index=proj_df.index)
+
+        if dim_mode.startswith("2D"):
+            st.plotly_chart(
+                plot_pca_scatter_2d(proj_df, color_series, color_by, pca_res, query_mask=ctx["query_mask"]),
+                use_container_width=True,
+                key="pca_scatter_2d",
+            )
+        else:
+            st.plotly_chart(
+                plot_pca_scatter_3d(proj_df, color_series, color_by, pca_res),
+                use_container_width=True,
+                key="pca_scatter_3d",
+            )
+
+        ld1, ld2 = st.columns(2, gap="large")
+        with ld1:
+            st.plotly_chart(plot_pca_loadings_bar(pca_res["loadings_pc1"], "PC1"), use_container_width=True, key="pca_load1")
+        with ld2:
+            st.plotly_chart(plot_pca_loadings_bar(pca_res["loadings_pc2"], "PC2"), use_container_width=True, key="pca_load2")
+
+
+# =============================================================================
+# VIEW 3: UNSUPERVISED K-MEANS CLUSTERING
+# =============================================================================
+elif active_view == VIEW_OPTIONS[2]:
+    res_df = st.session_state.results_summary
+    raw_df = st.session_state.uploaded_df
+    render_section_heading(
+        "Unsupervised K-Means Clustering",
+        "Discover natural traffic groupings in scaled 80-feature space without Attack_type labels.",
+    )
+
+    if res_df is not None and raw_df is not None:
+        ctx = get_unsupervised_context(raw_df, res_df)
+        pca_res = ctx["pca_res"]
+        X_scaled = pca_res["X_scaled"]
+        disp_raw = ctx["raw_df"].iloc[: len(X_scaled)].copy()
+        disp_res = ctx["res_df"].iloc[: len(X_scaled)].copy()
+
+        if ctx["is_fallback"]:
+            st.markdown(
+                f'<div class="light-amber-banner">ℹ️ <b>Small-Batch Mode ({len(raw_df)} flow):</b> '
+                f'K-Means clustering requires multiple flows. Running Elbow, Silhouette, and cluster profiling '
+                f'on the 120-flow reference baseline (<code>sample_iot_traffic_all_classes.csv</code>).</div>',
+                unsafe_allow_html=True,
+            )
+
+        max_k = min(8, max(2, len(X_scaled) - 1))
+        sel_k = st.slider(
+            "Select Number of Clusters (K)",
+            min_value=2,
+            max_value=max_k,
+            value=min(4, max_k),
+            key="kmeans_k_slider",
+        )
+
+        metrics_df = compute_kmeans_elbow_and_silhouette(X_scaled, k_min=2, k_max=8)
+        km_res = fit_kmeans_clustering(X_scaled, sel_k)
+        profile_df = build_cluster_profile_table(disp_raw, km_res["labels"], disp_res)
+
+        c1, c2, c3, c4 = st.columns(4, gap="medium")
+        with c1:
+            render_kpi_card("Active Clusters (K)", f"{km_res['k']}", '<span class="pill-blue">KMeans (n_init=10)</span>')
+        with c2:
+            sil_badge = "pill-benign" if km_res["silhouette"] >= 0.35 else "pill-amber"
+            render_kpi_card("Silhouette Score", f"{km_res['silhouette']:.3f}", f'<span class="{sil_badge}">Cluster cohesion (-1 to +1)</span>')
+        with c3:
+            render_kpi_card("WCSS / Inertia", f"{km_res['inertia']:,.0f}", '<span class="pill-blue">Within-cluster sum of squares</span>')
+        with c4:
+            top_share = float(profile_df["Share (%)"].max()) if len(profile_df) else 0.0
+            render_kpi_card("Largest Cluster Share", f"{top_share:.1f}%", f'<span class="pill-blue">{len(X_scaled):,} flows clustered</span>')
+
+        if len(metrics_df) > 0:
+            st.plotly_chart(
+                plot_kmeans_elbow_and_silhouette(metrics_df, sel_k),
+                use_container_width=True,
+                key="km_elbow_sil",
+            )
+
+        st.plotly_chart(
+            plot_cluster_vs_class_stacked(km_res["labels"], disp_res),
+            use_container_width=True,
+            key="km_stacked",
+        )
+
+        render_section_heading(
+            "Cluster Profile Summary",
+            "Flow counts, dominant predicted class, benign proportion, and mean traffic characteristics per cluster.",
+        )
+        st.dataframe(profile_df, width="stretch", hide_index=True)
+
+
+# =============================================================================
+# VIEW 4: WHY THIS MODEL IS BEST (STATISTICAL & VISUAL PROOF)
+# =============================================================================
+elif active_view == VIEW_OPTIONS[3]:
     sizes_map = {k: v[0] for k, v in get_model_disk_sizes().items()}
     render_model_verdict_card(sizes_map)
+    render_supervised_vs_unsupervised_card()
 
     bench_df, consensus_df = build_all_models_benchmark_and_consensus(st.session_state.uploaded_df)
 
@@ -698,9 +922,9 @@ elif active_view == VIEW_OPTIONS[1]:
 
 
 # =============================================================================
-# VIEW 3: SINGLE FLOW SIMULATOR (ALL 5 MODELS SIDE-BY-SIDE)
+# VIEW 5: SINGLE FLOW SIMULATOR (ALL 5 MODELS SIDE-BY-SIDE)
 # =============================================================================
-elif active_view == VIEW_OPTIONS[2]:
+elif active_view == VIEW_OPTIONS[4]:
     render_section_heading(
         "Single Flow Simulator",
         "Load a real Benign IoT or DDoS flow preset, tweak network parameters, and watch all 5 models classify simultaneously.",
